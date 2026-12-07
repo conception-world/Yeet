@@ -260,11 +260,13 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 				-- if we didn't understand the id shape.
 				local kind = payload["type"]
 				if kind == "project_opened" then
+					attempt = 0
 					local sid = payload["session_id"]
 					if typeof(sid) == "string" then
 						sessionId = sid
 					end
 				elseif kind == "resumed" then
+					attempt = 0
 					local sid = payload["session_id"]
 					if typeof(sid) == "string" then
 						sessionId = sid
