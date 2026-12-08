@@ -109,6 +109,10 @@ const WS_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// 8 × 16 MiB = 128 MiB, still bounded, and probe connections are torn
 /// down in milliseconds.
 const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+/// Time a client has to finish the WebSocket upgrade and send its Hello.
+/// Without it a socket that connects and stays silent holds one of the
+/// `MAX_CONCURRENT_CONNECTIONS` slots forever.
+const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Threshold above which `write_frame` logs the outbound payload size at
 /// `warn!`. Sized so steady-state `FileChanged` frames (~10s of KB) stay at
 /// `trace!` and only handshake / bulk-sync payloads draw attention — the
@@ -4635,15 +4639,19 @@ async fn handle_connection(
         }
         Ok(response)
     };
-    let ws = accept_hdr_async_with_config(stream, origin_check, Some(ws_config))
-        .await
-        .context("ws handshake")?;
+    let ws = tokio::time::timeout(
+        HELLO_TIMEOUT,
+        accept_hdr_async_with_config(stream, origin_check, Some(ws_config)),
+    )
+    .await
+    .context("no ws handshake within the hello timeout")?
+    .context("ws handshake")?;
     info!(%peer, "client connected");
     let (mut writer, mut reader) = ws.split();
 
-    let first = reader
-        .next()
+    let first = tokio::time::timeout(HELLO_TIMEOUT, reader.next())
         .await
+        .context("no hello within the hello timeout")?
         .context("connection closed before hello")??;
     let (
         version,
