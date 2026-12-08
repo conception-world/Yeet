@@ -4,6 +4,19 @@ All notable changes to the Yeet VS Code extension are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] — Active place for AI agents
+
+### Added
+- The plugin now sends its `place_id` in the Hello frame (omitted for a place
+  that has never been saved). The daemon writes `<project>/.yeet/active-place.json`
+  (`{"placeId": N}`) when a plugin session starts, so an AI agent can bind the
+  Studio MCP to the same place Yeet is syncing. The field is optional on the wire;
+  older plugins keep working and simply never write the file.
+
+### Changed
+- `PlaceId` was previously never sent to the daemon. It still takes no part in
+  authorization and is not logged.
+
 ## [0.6.1] — Fixes for a first sync into a fresh place
 
 Follow-up to 0.6.0. Everything here was found by syncing a real Wally

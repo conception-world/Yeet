@@ -4641,8 +4641,15 @@ async fn handle_connection(
         .next()
         .await
         .context("connection closed before hello")??;
-    let (version, snapshot, role, claimed_session, request_bootstrap_preview, claimed_auth) =
-        match parse_client_msg(&first)? {
+    let (
+        version,
+        snapshot,
+        role,
+        claimed_session,
+        request_bootstrap_preview,
+        claimed_auth,
+        place_id,
+    ) = match parse_client_msg(&first)? {
             ClientMsg::Hello {
                 version,
                 studio_snapshot,
@@ -4650,6 +4657,7 @@ async fn handle_connection(
                 session_id,
                 request_bootstrap_preview,
                 auth_token,
+                place_id,
             } => (
                 version,
                 studio_snapshot,
@@ -4657,6 +4665,7 @@ async fn handle_connection(
                 session_id,
                 request_bootstrap_preview,
                 auth_token,
+                place_id,
             ),
             other => {
                 bail!("expected Hello as first frame, got {other:?}");
@@ -4799,6 +4808,12 @@ async fn handle_connection(
             // discovery probe from another Studio reports `plugin_connected`.
             // The guard clears it on every exit path of the session below.
             let _presence = PluginSessionGuard::new(plugin_presence);
+            if let Some(id) = place_id.filter(|id| *id != 0) {
+                let root = state.read().await.root.clone();
+                if let Err(e) = registry::write_active_place(&root, id) {
+                    warn!(error = ?e, "failed to write .yeet/active-place.json");
+                }
+            }
             run_plugin_session(
                 state,
                 sessions,

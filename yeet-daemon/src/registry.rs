@@ -232,6 +232,19 @@ fn write_at(path: &Path, file: &RegistryFile) -> Result<()> {
     }
 }
 
+pub fn write_active_place(root: &Path, place_id: u64) -> Result<()> {
+    let dir = root.join(".yeet");
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let path = dir.join("active-place.json");
+    let tmp = dir.join(format!("active-place.json.tmp.{}", std::process::id()));
+    let body = format!("{{\"placeId\":{place_id}}}\n");
+    std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("rename {} -> {}", tmp.display(), path.display()))
+    })
+}
+
 /// True when something accepts a TCP connection on `127.0.0.1:port`.
 ///
 /// Proof that the port is occupied, NOT that our daemon occupies it — see the

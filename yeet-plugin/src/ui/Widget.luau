@@ -233,7 +233,7 @@ type ViewProps = {
 -- MIN_COMPATIBLE_PLUGIN_VERSION) and shown in the dock title, so the two must
 -- never drift — a plugin that advertises one version and displays another makes
 -- "which build am I running?" unanswerable from a bug report.
-local PLUGIN_VERSION = "0.6.1"
+local PLUGIN_VERSION = "0.6.2"
 
 -- First port a daemon tries, and so the fallback when nothing has been picked.
 -- Not a promise of where any given daemon is: with one daemon per project they
@@ -267,9 +267,9 @@ end
 
 -- Per-place key remembering which daemon this place last connected to.
 --
--- This is the ONLY place Yeet reads a Roblox identity value, and it is used
--- purely as an opaque namespacing integer: never sent to the daemon, never
--- logged, never part of any authorization decision.
+-- `game.PlaceId` is an opaque namespacing integer. It is also sent in the Hello
+-- as `place_id` so the daemon can write `<root>/.yeet/active-place.json` for
+-- agents; it is never logged and never part of any authorization decision.
 --
 -- It has to be per-place because `plugin:SetSetting` is scoped to the user's
 -- Studio profile, not the place file. A single shared key would have two open
@@ -1740,6 +1740,13 @@ function Widget._onConnectPressed(self: Widget)
       }
       if sessionId ~= nil then
         payload.session_id = sessionId
+      end
+      local placeId = 0
+      pcall(function()
+        placeId = game.PlaceId
+      end)
+      if placeId ~= 0 then
+        payload.place_id = placeId
       end
       -- Auth token from the previous successful pairing, if any.
       -- Empty/nil sends no `auth_token` field; the daemon's auth

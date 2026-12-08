@@ -88,6 +88,8 @@ pub enum ClientMsg {
         /// for empty plugin tokens, see daemon `handle_connection`).
         #[serde(default)]
         auth_token: Option<String>,
+        #[serde(default)]
+        place_id: Option<u64>,
     },
     /// Second half of the auth dance: plugin sends this AFTER it
     /// received `AuthChallenge` and the user clicked "Pair" in the
