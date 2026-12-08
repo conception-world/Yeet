@@ -266,3 +266,28 @@ fn sha256_hex(bytes: &[u8]) -> String {
 async fn _next_frame_used(ws: &mut common::Ws) -> Result<serde_json::Value> {
     next_frame(ws, Duration::from_secs(1)).await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pongs_are_not_replayed_on_resume() -> Result<()> {
+    let daemon = spawn_test_daemon(&[("src/A.luau", "v1")])?;
+    let mut plugin = connect_as(&daemon, "plugin").await?;
+    let session_id = drain_project_opened(&mut plugin).await?;
+
+    for seq in 1..=3_u64 {
+        send_json(&mut plugin, json!({"type": "ping", "seq": seq})).await?;
+        let _ = next_matching(&mut plugin, Duration::from_secs(2), |v| {
+            v.get("type").and_then(|t| t.as_str()) == Some("pong")
+        })
+        .await?;
+    }
+
+    drop(plugin);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut resumed_plugin = connect_as_with_session(&daemon, "plugin", &session_id).await?;
+    let resumed = next_matching(&mut resumed_plugin, Duration::from_secs(3), |v| {
+        v.get("type").and_then(|t| t.as_str()) == Some("resumed")
+    })
+    .await?;
+    assert_eq!(resumed.get("replayed").and_then(|n| n.as_u64()), Some(0), "{resumed}");
+    Ok(())
+}

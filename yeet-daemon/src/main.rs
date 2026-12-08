@@ -5136,8 +5136,16 @@ async fn run_plugin_session(
                         continue;
                     }
                     limiter_tokens -= 1.0;
-                    if let Err(e) =
-                        dispatch_client_frame(&state, &sessions, &frame, &bcast_tx).await
+                    let mut reply: Option<ServerMsg> = None;
+                    let dispatched =
+                        dispatch_client_frame(&state, &sessions, &frame, &bcast_tx, &mut reply).await;
+                    if let Some(msg) = reply
+                        && let Err(e) = write_frame(&mut writer, &msg).await
+                    {
+                        warn!(%peer, error = ?e, "send failed; dropping client");
+                        break;
+                    }
+                    if let Err(e) = dispatched
                     {
                         warn!(%peer, error = ?e, "client frame handling failed");
                         // Surface the failure to the plugin dock instead of
@@ -5708,6 +5716,7 @@ async fn dispatch_client_frame(
     sessions: &Arc<Mutex<SyncbackSessions>>,
     frame: &Message,
     bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+    reply: &mut Option<ServerMsg>,
 ) -> Result<()> {
     match frame {
         Message::Text(_) => {}
@@ -5925,13 +5934,7 @@ async fn dispatch_client_frame(
             Ok(())
         }
         ClientMsg::Ping { seq } => {
-            // Heartbeat probe. Reply via the broadcast channel so the
-            // existing per-client write loop carries it back — keeps the
-            // pong on the same back-pressure path as every other frame.
-            // Pongs aren't recorded into pending_deltas (they're useless
-            // on resume) but using broadcast is fine because the channel
-            // can absorb the trickle.
-            broadcast_server_msg(state, bcast_tx, ServerMsg::Pong { seq }).await;
+            *reply = Some(ServerMsg::Pong { seq });
             Ok(())
         }
         ClientMsg::FileApplied { path, sha256 } => {
