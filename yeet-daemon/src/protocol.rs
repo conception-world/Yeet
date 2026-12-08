@@ -276,6 +276,9 @@ pub enum ClientMsg {
     /// errors. Best-effort: a missed `SessionEnd` is no worse than the
     /// pre-existing behaviour (silent disconnect).
     SessionEnd {},
+    /// Extension-only: the editor that spawned this daemon asks it to exit
+    /// cleanly (unregister, close sockets) instead of being force-killed.
+    Shutdown {},
     /// Plugin liveness probe sent every `HEARTBEAT_INTERVAL_SEC`. Daemon
     /// replies with `ServerMsg::Pong`. The plugin tracks the round-trip and
     /// forces a reconnect if no Pong arrives within the missed-window — the

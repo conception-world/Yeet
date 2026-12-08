@@ -513,6 +513,7 @@ async fn main() -> Result<()> {
             info!("shutdown: ctrl+c received");
             Ok(())
         }
+        () = SHUTDOWN.notified() => Ok(()),
     };
 
     // Clean exit: drop our row. A SIGKILL, a panic, or a force-quit skips this
@@ -526,6 +527,9 @@ async fn main() -> Result<()> {
 
     result
 }
+
+static SHUTDOWN: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
@@ -5306,6 +5310,10 @@ async fn dispatch_extension_frame(
                 warn!(error = ?e, "bulk sync preview (from ide) failed");
             }
         }
+        ClientMsg::Shutdown {} => {
+            info!("shutdown: requested by the extension");
+            SHUTDOWN.notify_one();
+        }
         other => {
             warn!("extension sent an unsupported frame: {other:?}");
         }
@@ -5946,6 +5954,10 @@ async fn dispatch_client_frame(
             // A4/M14 apply-NAK: Studio could not apply. Drop the pending apply
             // (base stays put) and surface the failure instead of swallowing it.
             handle_file_apply_failed(state, path, reason, bcast_tx).await
+        }
+        ClientMsg::Shutdown {} => {
+            warn!("plugin sent shutdown, which only the extension may send; ignoring");
+            Ok(())
         }
     }
 }

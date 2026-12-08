@@ -36,6 +36,7 @@ use tokio_tungstenite::{
 pub struct TestDaemon {
     pub addr: String,
     pub project_root: tempfile::TempDir,
+    home: tempfile::TempDir,
     child: Option<Child>,
 }
 
@@ -89,6 +90,25 @@ impl TestDaemon {
     }
 }
 
+impl TestDaemon {
+    pub fn registry_json(&self) -> String {
+        std::fs::read_to_string(self.home.path().join(".yeet").join("daemons.json"))
+            .unwrap_or_default()
+    }
+
+    pub fn wait_exit(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Some(child) = self.child.as_mut() else { return true };
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}
+
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -135,6 +155,7 @@ pub fn spawn_test_daemon_with_args(
         std::fs::write(&abs, content).with_context(|| format!("write {}", abs.display()))?;
     }
 
+    let home = tempfile::tempdir().context("home tempdir")?;
     let exe = env!("CARGO_BIN_EXE_yeet-daemon");
     let mut cmd = Command::new(exe);
     cmd.arg(root.as_os_str())
@@ -143,7 +164,9 @@ pub fn spawn_test_daemon_with_args(
     for extra in extra_args {
         cmd.arg(extra);
     }
-    cmd.env("RUST_LOG", "yeet_daemon=info")
+    cmd.env("USERPROFILE", home.path())
+        .env("HOME", home.path())
+        .env("RUST_LOG", "yeet_daemon=info")
         // tracing-subscriber's fmt layer auto-detects a TTY and emits
         // ANSI color escapes when present. Under cargo's test runner
         // stderr happens to look TTY-ish on some shells, and the
@@ -177,6 +200,7 @@ pub fn spawn_test_daemon_with_args(
     Ok(TestDaemon {
         addr,
         project_root: dir,
+        home,
         child: Some(child),
     })
 }
