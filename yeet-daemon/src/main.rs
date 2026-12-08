@@ -479,7 +479,7 @@ async fn main() -> Result<()> {
             env!("CARGO_PKG_VERSION"),
         )
     });
-    if let Some(entry) = registry_entry.clone() {
+    let registration = registry_entry.clone().map(|entry| {
         tokio::task::spawn_blocking(move || match registry::register(&entry) {
             Ok(()) => info!(
                 daemon_id = %entry.daemon_id,
@@ -492,8 +492,8 @@ async fn main() -> Result<()> {
                  guard will fall back to spawning its own daemon (harmless, just an \
                  extra process)"
             ),
-        });
-    }
+        })
+    });
 
     // Reported to discovery probes as `DaemonInfo.plugin_connected`.
     let plugin_presence: PluginPresence =
@@ -523,6 +523,9 @@ async fn main() -> Result<()> {
     // Clean exit: drop our row. A SIGKILL, a panic, or a force-quit skips this
     // entirely, which is exactly why readers prune by probing the port rather
     // than trusting the file to be accurate.
+    if let Some(registration) = registration {
+        let _ = registration.await;
+    }
     if let Some(entry) = &registry_entry {
         if let Err(e) = registry::unregister(&entry.daemon_id) {
             warn!(error = ?e, "could not remove this daemon from the registry");
