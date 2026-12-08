@@ -1512,6 +1512,28 @@ function Widget._onConnectPressed(self: Widget)
   -- and write — or clear — the wrong project's token. Binding the id to the
   -- connection makes each handler act on the daemon it actually belongs to.
   local connectionDaemonId: string? = self.activeDaemonId
+  local confirmedDaemonId: string? = nil
+  local sessionDaemonId: string? = nil
+  local pendingToken: string? = nil
+
+  local function persistToken(daemonId: string, token: string)
+    local failure = Settings.writeWrapped(self.plugin, authTokenKey(daemonId), token)
+    if failure ~= nil then
+      self:_appendLog(`!! failed to persist auth token: {failure}`)
+    else
+      self:_appendLog("auth token saved for this project")
+    end
+  end
+
+  local function confirmDaemon(daemonId: string)
+    confirmedDaemonId = daemonId
+    sessionDaemonId = daemonId
+    local token = pendingToken
+    pendingToken = nil
+    if token ~= nil then
+      persistToken(daemonId, token)
+    end
+  end
 
   applier:setDaemonIdHook(function(daemonId: string)
     -- Learned here for a plugin that connected via a manual Daemon URL and so
@@ -1520,6 +1542,7 @@ function Widget._onConnectPressed(self: Widget)
     if self.activeDaemonId ~= daemonId then
       self.activeDaemonId = daemonId
     end
+    confirmDaemon(daemonId)
   end)
   applier:setProjectRootMismatchHook(function(expected: string, got: string)
     self:_appendLog(
@@ -1546,23 +1569,12 @@ function Widget._onConnectPressed(self: Widget)
     if token == "" then
       return
     end
-    local daemonId = connectionDaemonId
-    if daemonId == nil or daemonId == "" then
-      -- No id yet means `project_opened` has not arrived on THIS connection, so
-      -- we do not know which project this token belongs to. Storing it under a
-      -- guessed key would be worse than not storing it: the next connect
-      -- re-pairs via the breadcrumb, which is invisible to the user.
-      self:_appendLog("auth token received before project id; will re-pair next time")
+    local daemonId = confirmedDaemonId
+    if daemonId == nil then
+      pendingToken = token
       return
     end
-    local failure = Settings.writeWrapped(self.plugin, authTokenKey(daemonId), token)
-    if failure ~= nil then
-      -- Surfaced rather than swallowed: a key that silently fails to persist is
-      -- exactly how the legacy dotted-key bug hid for so long.
-      self:_appendLog(`!! failed to persist auth token: {failure}`)
-    else
-      self:_appendLog("auth token saved for this project")
-    end
+    persistToken(daemonId, token)
   end)
   applier:setAuthRejectedHandler(function(payload: any)
     -- The daemon rejected our token (typically stale after a daemon restart —
@@ -1801,6 +1813,8 @@ function Widget._onConnectPressed(self: Widget)
       return payload
     end,
     onOpen = function(attempt: number, sessionId: string?)
+      confirmedDaemonId = nil
+      pendingToken = nil
       if attempt == 0 then
         self:_appendLog("socket open; sending hello")
       elseif sessionId ~= nil then
@@ -1850,6 +1864,10 @@ function Widget._onConnectPressed(self: Widget)
       end
     end,
     onResumed = function(_sessionId: string, replayed: number)
+      local daemonId = sessionDaemonId
+      if daemonId ~= nil then
+        confirmDaemon(daemonId)
+      end
       self:_appendLog(`resumed: {replayed} buffered frame(s)`)
     end,
     onOutgoingFlush = function(count: number)
