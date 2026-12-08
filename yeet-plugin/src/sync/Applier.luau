@@ -238,6 +238,7 @@ type self = {
 	-- daemon as a `StudioSnapshotReport`. The daemon then drives the preview
 	-- UI through the existing `BulkSyncPreview`/`BulkSyncConfirm` messages.
 	bootstrapPreviewMode: boolean,
+	bootstrapGen: number,
 	onBootstrapSnapshot: BootstrapSnapshotHook?,
 	-- Cached `project_root` advertised by the daemon on the first
 	-- ProjectOpened. Compared on every later ProjectOpened so a daemon that
@@ -312,6 +313,7 @@ function Applier.new(log: Log): Applier
 		onAuthGranted = nil :: ((any) -> ())?,
 		onAuthRejected = nil :: ((any) -> ())?,
 		bootstrapPreviewMode = false,
+		bootstrapGen = 0,
 		onBootstrapSnapshot = nil :: BootstrapSnapshotHook?,
 		projectRoot = nil :: string?,
 		onProjectRootMismatch = nil :: ((expected: string, got: string) -> ())?,
@@ -630,7 +632,15 @@ local function applyProjectOpenedForPreview(self: Applier, project: Project)
 	-- through resetPerSessionState keeps them from diverging again.
 	resetPerSessionState(self)
 
+	self.bootstrapGen += 1
+	local gen = self.bootstrapGen
+	local started = os.clock()
+	self.log("bootstrap: reading Studio scripts...")
 	local result = TreeBuilder.discover(project)
+	if gen ~= self.bootstrapGen then
+		self.log("bootstrap: superseded by a newer session; discarded")
+		return
+	end
 	self.mappings = result.mappings
 	self.deferredMounts = result.deferred
 	self.fixedClass = result.fixedClass
@@ -671,7 +681,9 @@ local function applyProjectOpenedForPreview(self: Applier, project: Project)
 		)
 		return
 	end
-	self.log(`bootstrap preview: reporting {#snapshot} studio script(s) to daemon`)
+	self.log(
+		`bootstrap preview: reporting {#snapshot} studio script(s) to daemon ({math.floor((os.clock() - started) * 1000)} ms)`
+	)
 	hook(snapshot)
 end
 
@@ -787,6 +799,8 @@ local function applyProjectOpened(self: Applier, msg: any)
 		applyProjectOpenedForPreview(self, project)
 		return
 	end
+	self.bootstrapGen += 1
+	local gen = self.bootstrapGen
 	-- Re-bootstrap path (daemon restarted without a matching session_id).
 	-- `TreeBuilder.build` reuses same-class children by name, so the second
 	-- pass is a no-op for instances that already existed; wiping our own
@@ -829,6 +843,10 @@ local function applyProjectOpened(self: Applier, msg: any)
 	-- already the just-materialized maps, so the result is identical to the
 	-- old in-recording call.
 	untracked = TreeBuilder.findUntracked(self.mappings, self.fileToInstance)
+	if gen ~= self.bootstrapGen then
+		self.log("bootstrap: superseded by a newer session; discarded")
+		return
+	end
 	-- Register tracking outside the recording: SourceWatcher connects signals
 	-- but does not mutate Source, so there is nothing to roll back.
 	for _, file in initialFiles do
@@ -1696,6 +1714,7 @@ function Applier.reset(self: Applier)
 	table.clear(self.liveConnections)
 	resetPerSessionState(self)
 	self.bootstrapped = false
+	self.bootstrapGen += 1
 	-- Drop any unprocessed bulk_sync_preview frames from the previous
 	-- session — they reference a request_id the daemon already retired.
 	self.bufferedBulkSyncPreviews = {}
