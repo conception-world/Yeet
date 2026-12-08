@@ -16,6 +16,34 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - `PlaceId` was previously never sent to the daemon. It still takes no part in
   authorization and is not logged.
+- Editors can stop the daemon cleanly: an authenticated extension sends
+  `{"type":"shutdown"}` and the daemon unregisters and exits, instead of being
+  force-killed with a stale registry row left behind.
+
+### Fixed
+- **Connecting to a large place took ~40 s.** The bootstrap walk yielded a
+  whole frame every 200 instances; a place with 465k mapped instances waited
+  ~2300 frames. It now yields on an 8 ms frame budget (0.56 s on the same place).
+- **The plugin stopped retrying after a refused connect.** A socket error now
+  counts as a lost connection and schedules a reconnect. From the second retry
+  on, the plugin also rescans the port window for the same project, so a daemon
+  that restarted on another port is found again.
+- A late close or message from an older socket can no longer clear the live
+  connection, and a disconnect no longer reports a stale close afterwards.
+- **Long sessions lost their resume buffer.** Heartbeat pongs were recorded as
+  replayable deltas; after a few hours the buffer overflowed and the next
+  reconnect did a full bootstrap. Pongs now go only to the plugin that pinged.
+- A disconnect or reconnect during the bootstrap walk could send a stale Studio
+  snapshot into the next session and open a second sync preview.
+- The picker could not see daemons on ports 34878–34881 while connected.
+- The plugin no longer starts inside Play/Run test DataModels.
+- The pairing token is saved under the daemon that issued it, not whichever one
+  was selected before.
+- Daemon: registry upkeep no longer delays the first connection or opens a
+  socket to the daemon's own port; silent sockets are dropped after 5 s instead
+  of holding a connection slot forever; audit.log lines no longer interleave;
+  a second editor extension no longer kicks the first one off (Fluw and VS Code
+  on the same project used to disconnect each other in a loop).
 
 ## [0.6.1] — Fixes for a first sync into a fresh place
 
