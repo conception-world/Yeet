@@ -5231,18 +5231,20 @@ async fn run_extension_session(
     }
     info!(%peer, "extension channel registered");
 
+    let mut addressed = true;
     loop {
         tokio::select! {
-            msg = ext_rx.recv() => match msg {
+            msg = ext_rx.recv(), if addressed => match msg {
                 Some(m) => {
                     if let Err(e) = write_frame(&mut writer, &m).await {
                         warn!(%peer, error = ?e, "extension send failed; closing");
                         break;
                     }
                 }
-                // Sender side closed (no one holds the tx anymore) — shouldn't
-                // happen while we're alive, but exit cleanly if it does.
-                None => break,
+                None => {
+                    info!(%peer, "a newer extension took the request channel; keeping this one for its commands");
+                    addressed = false;
+                }
             },
             incoming = reader.next() => match incoming {
                 None | Some(Ok(Message::Close(_))) => break,
