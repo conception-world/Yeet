@@ -98,6 +98,18 @@ export type BuildResult = {
 	relocations: { string },
 }
 
+local WALK_FRAME_BUDGET_SEC = 0.008
+
+local function newFrameBudget(): () -> ()
+	local frameStart = os.clock()
+	return function()
+		if os.clock() - frameStart >= WALK_FRAME_BUDGET_SEC then
+			task.wait()
+			frameStart = os.clock()
+		end
+	end
+end
+
 local function classFor(kind: ScriptKind): string
 	if kind == "module_script" then
 		return "ModuleScript"
@@ -561,22 +573,18 @@ end
 --
 -- Read-only. The bootstrap caller runs this OUTSIDE its ChangeHistoryService
 -- recording (M9) so the yields below never hold a recording open across
--- frames. Yields every YIELD_EVERY descendants — the same cadence as
--- `discover` — so a place with thousands of instances doesn't freeze the main
--- thread while the daemon is being bootstrapped.
+-- frames. Yields on the same frame budget as `discover`, so a place with
+-- thousands of instances doesn't freeze the main thread while the daemon is
+-- being bootstrapped.
 function TreeBuilder.findUntracked(
 	mappings: Mappings,
 	fileToInstance: { [string]: Instance }
 ): { Untracked }
 	local out: { Untracked } = {}
-	local YIELD_EVERY = 200
-	local processed = 0
+	local yieldIfOverBudget = newFrameBudget()
 	for mapPath, parent in pairs(mappings) do
 		for _, desc in parent:GetDescendants() do
-			processed += 1
-			if processed % YIELD_EVERY == 0 then
-				task.wait()
-			end
+			yieldIfOverBudget()
 			if not desc:IsA("LuaSourceContainer") then
 				continue
 			end
@@ -852,21 +860,10 @@ function TreeBuilder.discover(
     local deferred: DeferredMounts = {}
     traverseTreeDryRun(project.tree, game, mappings, fixedClass, deferred, nil, nil)
     local scripts: { DiscoveredScript } = {}
-    -- Yield every YIELD_EVERY descendants so a place with thousands of
-    -- instances doesn't block the main thread for several seconds.
-    -- Without this the user perceives the plugin as a freeze/crash on
-    -- bootstrap-preview against a real production place. 200 is a
-    -- compromise: small enough to keep frame budget under ~16ms even on
-    -- weak hardware, large enough that the per-yield overhead doesn't
-    -- dominate for small projects.
-    local YIELD_EVERY = 200
-    local processed = 0
+    local yieldIfOverBudget = newFrameBudget()
     for mapPath, parent in pairs(mappings) do
         for _, desc in parent:GetDescendants() do
-            processed += 1
-            if processed % YIELD_EVERY == 0 then
-                task.wait()
-            end
+            yieldIfOverBudget()
             local path, kind = computePath(mapPath, parent, desc)
             if path == nil or kind == nil then
                 continue
