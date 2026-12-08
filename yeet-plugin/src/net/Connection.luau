@@ -102,17 +102,28 @@ function Connection.connect(url: string, handlers: Handlers, options: Options?):
 		end
 	end)
 
+	local lost = false
+	local function markLost()
+		if lost then
+			return
+		end
+		lost = true
+		if handlers.onClose then
+			handlers.onClose()
+		end
+	end
+
 	socket.Error:Connect(function(statusCode: number, message: string)
 		handlers.onError(
 			string.format("ws error [%d]: %s", statusCode, tostring(message))
 		)
+		pcall(function()
+			socket:Close()
+		end)
+		markLost()
 	end)
 
-	socket.Closed:Connect(function()
-		if handlers.onClose then
-			handlers.onClose()
-		end
-	end)
+	socket.Closed:Connect(markLost)
 
 	local handle: Handle
 	handle = {

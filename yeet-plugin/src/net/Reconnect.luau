@@ -27,9 +27,8 @@ export type Handlers = {
 	onOpen: ((attempt: number, sessionId: string?) -> ())?,
 	onMessage: (Payload) -> (),
 	onError: (string) -> (),
-	-- Fires on every socket close — userClosed or daemon-side. The Reconnect
-	-- module decides whether to retry afterwards; callers that need to know
-	-- "we are permanently done" should rely on `userClosed` via close().
+	-- Fires once per lost connection (daemon close, socket error or heartbeat
+	-- timeout), never after close(). The Reconnect module retries afterwards.
 	onClose: (() -> ())?,
 	-- Fires before each retry sleep so the UI can display
 	-- "reconnecting (attempt N in Xs)".
@@ -50,6 +49,7 @@ export type Handlers = {
 	-- only field is `skipHttpEnabledCheck`; future options should
 	-- live here too so plumbing is one place to change.
 	connectionOptions: { skipHttpEnabledCheck: boolean? }?,
+	resolveUrl: ((currentUrl: string, resolved: (url: string?) -> ()) -> ())?,
 }
 
 export type Handle = {
@@ -86,6 +86,7 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 	-- their generation no longer matches. `lastPongAt` is updated on
 	-- every Pong arrival.
 	local heartbeatGen = 0
+	local connGen = 0
 	local lastPongAt = 0
 	local pingSeq: number = 0
 
@@ -182,17 +183,59 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 			if userClosed then
 				return
 			end
-			tryConnect()
+			local resolve = handlers.resolveUrl
+			if resolve == nil or attempt < 2 then
+				tryConnect()
+				return
+			end
+			local resolvedOnce = false
+			resolve(url, function(found: string?)
+				if resolvedOnce or userClosed then
+					return
+				end
+				resolvedOnce = true
+				if found ~= nil and found ~= "" then
+					url = found
+				end
+				tryConnect()
+			end)
 		end)
+	end
+
+	local function loseConnection(gen: number)
+		if gen ~= connGen then
+			return
+		end
+		connGen += 1
+		heartbeatGen += 1
+		local dead = currentConn
+		currentConn = nil
+		if dead ~= nil then
+			pcall(function()
+				dead:close()
+			end)
+		end
+		if handlers.onClose ~= nil then
+			handlers.onClose()
+		end
+		if not userClosed then
+			attempt += 1
+			scheduleReconnect()
+		end
 	end
 
 	tryConnect = function()
 		local thisAttempt = attempt
+		connGen += 1
+		local myConnGen = connGen
 		-- `conn` must exist before `onOpen` can use it. Connection.connect
 		-- returns synchronously and Opened fires async, so the assignment
 		-- below races safely ahead of any callback.
 		local conn: ConnectionHandle? = Connection.connect(url, {
 			onOpen = function()
+				if myConnGen ~= connGen then
+					return
+				end
 				local current = currentConn
 				if current == nil then
 					return
@@ -242,11 +285,7 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 								"heartbeat timeout: no pong in %ds",
 								HEARTBEAT_TIMEOUT_SEC
 							))
-							local dead = currentConn
-							currentConn = nil
-							if dead ~= nil then
-								pcall(function() dead:close() end)
-							end
+							loseConnection(myConnGen)
 							return
 						end
 					end
@@ -256,6 +295,9 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 				end
 			end,
 			onMessage = function(payload: Payload)
+				if myConnGen ~= connGen then
+					return
+				end
 				-- Intercept for session tracking; never drop the frame, even
 				-- if we didn't understand the id shape.
 				local kind = payload["type"]
@@ -286,26 +328,29 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 				handlers.onMessage(payload)
 			end,
 			onError = function(err: string)
+				if myConnGen ~= connGen then
+					return
+				end
 				handlers.onError(err)
 			end,
 			onClose = function()
-				currentConn = nil
-				if handlers.onClose ~= nil then
-					handlers.onClose()
-				end
-				if not userClosed then
-					attempt += 1
-					scheduleReconnect()
-				end
+				loseConnection(myConnGen)
 			end,
 		}, handlers.connectionOptions)
 		if conn == nil then
 			-- Connection.connect already surfaced the error via onError. Treat
 			-- as a failed open: bump attempt and back off like a normal close.
-			if not userClosed then
+			if myConnGen == connGen and not userClosed then
+				connGen += 1
 				attempt += 1
 				scheduleReconnect()
 			end
+			return
+		end
+		if myConnGen ~= connGen then
+			pcall(function()
+				conn:close()
+			end)
 			return
 		end
 		currentConn = conn
@@ -340,6 +385,8 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 		end,
 		close = function(_self: Handle)
 			userClosed = true
+			connGen += 1
+			heartbeatGen += 1
 			local conn = currentConn
 			currentConn = nil
 			-- Drop buffered edits: the session is over and they would never

@@ -1719,6 +1719,25 @@ function Widget._onConnectPressed(self: Widget)
     connectionOptions = {
       skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck,
     },
+    resolveUrl = function(currentUrl: string, resolved: (url: string?) -> ())
+      local daemonId = connectionDaemonId
+      if daemonId == nil or daemonId == "" then
+        resolved(nil)
+        return
+      end
+      Discovery.scan({ skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck }, function(entries: { DaemonEntry })
+        for _, entry in entries do
+          if entry.daemonId == daemonId then
+            if entry.url ~= currentUrl then
+              self:_appendLog(`{entry.projectName} daemon moved to {entry.url}`)
+            end
+            resolved(entry.url)
+            return
+          end
+        end
+        resolved(nil)
+      end)
+    end,
     buildHelloPayload = function(sessionId: string?): Payload
       -- `request_bootstrap_preview` opts into the two-stage cold-boot
       -- flow: after `ProjectOpened` the plugin ships a
