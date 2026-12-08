@@ -6,6 +6,10 @@ if not plugin then
   error("Yeet must run as a Studio plugin (not as a game script)", 0)
 end
 
+if not game:GetService("RunService"):IsEdit() then
+  return
+end
+
 -- Stamp the Studio Output so a reload can be verified without opening any
 -- widget. Match the version tag on `Widget` / `ConflictResolver` titles.
 print("[Yeet] plugin loaded v0.6.2")
