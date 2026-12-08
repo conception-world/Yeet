@@ -108,7 +108,12 @@ pub fn record(project_root: &Path, entry: &Entry<'_>) {
     }
 }
 
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn record_inner(project_root: &Path, entry: &Entry<'_>) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = log_path(project_root);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -123,12 +128,7 @@ fn record_inner(project_root: &Path, entry: &Entry<'_>) -> std::io::Result<()> {
         }
     }
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    // serde_json::to_writer + manual newline avoids allocating an
-    // intermediate String for what's typically a sub-1KB record.
-    serde_json::to_writer(&mut file, entry)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    file.write_all(b"\n")?;
-    Ok(())
+    file.write_all(&line)
 }
 
 /// Convenience for the common case: pulls `ts` from the system clock so
@@ -209,5 +209,35 @@ mod tests {
         std::fs::write(&logp, vec![b'x'; (MAX_BYTES + 1) as usize]).expect("inflate");
         record(dir.path(), &entry);
         assert!(logp.with_extension("log.1").exists(), "rotation should move .log.1");
+    }
+
+    #[test]
+    fn concurrent_records_never_interleave_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let note = "n".repeat(4096);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        let entry = Entry {
+                            ts: now_rfc3339(),
+                            kind: Kind::FsWrite,
+                            path: "src/Foo.luau",
+                            sha_before: None,
+                            sha_after: None,
+                            session_id: "s",
+                            note: Some(&note),
+                        };
+                        record(dir.path(), &entry);
+                    }
+                });
+            }
+        });
+        let body = std::fs::read_to_string(log_path(dir.path())).expect("read");
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 800);
+        for line in lines {
+            serde_json::from_str::<serde_json::Value>(line).expect("every line is one whole record");
+        }
     }
 }
