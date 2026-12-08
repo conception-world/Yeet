@@ -1015,6 +1015,7 @@ function Widget._startScanThen(self: Widget, afterScan: (() -> ())?)
 
   local handle = Discovery.scan({
     skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck,
+    reservedClients = if self.connection ~= nil then 1 else 0,
     log = function(message: string)
       if message:find("HTTP requests are disabled", 1, true) ~= nil then
         httpFailures += 1

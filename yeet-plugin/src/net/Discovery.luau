@@ -67,6 +67,7 @@ export type Options = {
 	-- "the picker is empty" from a user's machine, since the plugin has no test
 	-- runner and no console we can inspect.
 	log: ((string) -> ())?,
+	reservedClients: number?,
 }
 
 export type Handle = {
@@ -104,18 +105,19 @@ local PROBE_BATCH_SIZE = 4
 -- is slow but always works; going below would mean not scanning at all.
 local MIN_BATCH_SIZE = 1
 
--- Upper bound on a single probe. A port with nothing listening normally fails
--- its TCP connect almost immediately on loopback, so this budget is really for
--- the pathological case: something IS bound but never completes the WebSocket
--- upgrade (an unrelated app squatting a port in our window). Without a
--- per-probe deadline such a port would stall its whole batch.
+-- Upper bound on a single probe. On Windows a refused loopback connect takes
+-- about 2 s to report, so the budget sits just above that: a shorter one
+-- abandons dead-port clients that still hold a Studio client slot, and the next
+-- batch is refused. It also bounds the pathological case: something IS bound
+-- but never completes the WebSocket upgrade (an unrelated app squatting a port
+-- in our window).
 --
 -- Whether a dead loopback port reports itself promptly is the other thing
 -- Roblox does not document. If it does, this timeout is nearly never reached
 -- and a scan settles in milliseconds; if it does not, every scan would cost the
 -- full budget per batch. `FAST_SETTLE_GRACE_SEC` below removes that worst case
 -- without assuming either answer.
-local PROBE_TIMEOUT_SEC = 1.5
+local PROBE_TIMEOUT_SEC = 2.2
 
 -- Once ANY port in a batch has settled, the rest get only this much longer.
 --
@@ -135,7 +137,7 @@ local FAST_SETTLE_GRACE_SEC = 0.35
 -- under a second and this timer is simply cancelled by `finish` running first;
 -- being too tight would silently truncate a slow scan and show the user an
 -- empty picker on a machine that has daemons running.
-local SCAN_TIMEOUT_SEC = PORT_WINDOW_SIZE * PROBE_TIMEOUT_SEC + 4
+local SCAN_TIMEOUT_SEC = 2 * PORT_WINDOW_SIZE * (PROBE_TIMEOUT_SEC + 1) + 4
 
 local function parseEntry(payload: Payload, port: number): DaemonEntry?
 	if payload.type ~= "daemon_info" then
@@ -360,7 +362,7 @@ function Discovery.scan(
 		-- Adapts downward when Studio refuses concurrent clients. Never adapts
 		-- back up within a scan: having found a ceiling, re-testing it every
 		-- round would just re-fail the same ports.
-		local batchSize = PROBE_BATCH_SIZE
+		local batchSize = math.max(MIN_BATCH_SIZE, PROBE_BATCH_SIZE - (opts.reservedClients or 0))
 		-- Guards against an infinite retry loop when construction fails for a
 		-- reason that is NOT concurrency (HttpService disabled being the common
 		-- one). Each port earns at most one retry.
