@@ -49,7 +49,7 @@ export type Handlers = {
 	-- only field is `skipHttpEnabledCheck`; future options should
 	-- live here too so plumbing is one place to change.
 	connectionOptions: { skipHttpEnabledCheck: boolean? }?,
-	resolveUrl: ((currentUrl: string, resolved: (url: string?) -> ()) -> ())?,
+	resolveUrl: ((currentUrl: string, resolved: (url: string?) -> ()) -> (() -> ())?)?,
 }
 
 export type Handle = {
@@ -87,6 +87,7 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 	-- every Pong arrival.
 	local heartbeatGen = 0
 	local connGen = 0
+	local cancelResolve: (() -> ())? = nil
 	local lastPongAt = 0
 	local pingSeq: number = 0
 
@@ -189,11 +190,12 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 				return
 			end
 			local resolvedOnce = false
-			resolve(url, function(found: string?)
+			cancelResolve = resolve(url, function(found: string?)
 				if resolvedOnce or userClosed then
 					return
 				end
 				resolvedOnce = true
+				cancelResolve = nil
 				if found ~= nil and found ~= "" then
 					url = found
 				end
@@ -387,6 +389,11 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 			userClosed = true
 			connGen += 1
 			heartbeatGen += 1
+			local cancel = cancelResolve
+			cancelResolve = nil
+			if cancel ~= nil then
+				cancel()
+			end
 			local conn = currentConn
 			currentConn = nil
 			-- Drop buffered edits: the session is over and they would never

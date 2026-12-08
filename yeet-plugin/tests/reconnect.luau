@@ -106,6 +106,26 @@ do
 	check("session resets backoff and keeps new url", #conns == 4 and conns[4].url == "ws://new")
 end
 
+do
+	local conns: { Conn } = {}
+	local log: { string } = {}
+	local Reconnect = loadReconnect(conns)
+	local cancelled = false
+	local handle = Reconnect.run("ws://old", handlers(log, {
+		resolveUrl = function()
+			return function()
+				cancelled = true
+			end
+		end,
+	}))
+	conns[1].handlers.onClose()
+	task.wait(1.2)
+	conns[2].handlers.onClose()
+	task.wait(2.2)
+	handle:close()
+	check("close() cancels an in-flight rediscovery", cancelled and #conns == 2)
+end
+
 if failures > 0 then
 	error(`{failures} check(s) failed`)
 end

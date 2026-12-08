@@ -1732,13 +1732,13 @@ function Widget._onConnectPressed(self: Widget)
     connectionOptions = {
       skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck,
     },
-    resolveUrl = function(currentUrl: string, resolved: (url: string?) -> ())
+    resolveUrl = function(currentUrl: string, resolved: (url: string?) -> ()): (() -> ())?
       local daemonId = connectionDaemonId
       if daemonId == nil or daemonId == "" then
         resolved(nil)
-        return
+        return nil
       end
-      Discovery.scan({ skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck }, function(entries: { DaemonEntry })
+      local scan = Discovery.scan({ skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck }, function(entries: { DaemonEntry })
         for _, entry in entries do
           if entry.daemonId == daemonId then
             if entry.url ~= currentUrl then
@@ -1750,6 +1750,9 @@ function Widget._onConnectPressed(self: Widget)
         end
         resolved(nil)
       end)
+      return function()
+        scan:cancel()
+      end
     end,
     buildHelloPayload = function(sessionId: string?): Payload
       -- `request_bootstrap_preview` opts into the two-stage cold-boot
