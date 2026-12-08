@@ -256,9 +256,27 @@ pub fn port_is_live(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).is_ok()
 }
 
-/// Drops entries whose port no longer answers.
-fn prune(entries: Vec<Entry>) -> Vec<Entry> {
-    entries.into_iter().filter(|e| port_is_live(e.port)).collect()
+/// Drops entries whose port no longer answers, probing them in parallel so a
+/// registry full of dead rows costs one `PROBE_TIMEOUT`, not one per row.
+/// `own_port` is held by the caller, so any row on it is stale and is dropped
+/// without a probe: probing it would connect to the caller's own listener.
+fn prune(entries: Vec<Entry>, own_port: Option<u16>) -> Vec<Entry> {
+    let candidates: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| Some(e.port) != own_port)
+        .collect();
+    let live: Vec<bool> = std::thread::scope(|scope| {
+        let probes: Vec<_> = candidates
+            .iter()
+            .map(|e| scope.spawn(move || port_is_live(e.port)))
+            .collect();
+        probes.into_iter().map(|p| p.join().unwrap_or(false)).collect()
+    });
+    candidates
+        .into_iter()
+        .zip(live)
+        .filter_map(|(e, is_live)| is_live.then_some(e))
+        .collect()
 }
 
 /// Adds (or replaces) this daemon's entry and prunes dead ones.
@@ -276,7 +294,7 @@ pub fn register(entry: &Entry) -> Result<()> {
 /// `~/.yeet/daemons.json`.
 pub fn register_at(path: &Path, entry: &Entry) -> Result<()> {
     let mut file = read_at(path);
-    file.daemons = prune(file.daemons);
+    file.daemons = prune(file.daemons, Some(entry.port));
     file.daemons.retain(|e| e.daemon_id != entry.daemon_id);
     file.daemons.push(entry.clone());
     file.version = REGISTRY_VERSION;
@@ -312,7 +330,7 @@ pub fn read_live() -> Result<Vec<Entry>> {
 pub fn read_live_at(path: &Path) -> Result<Vec<Entry>> {
     let file = read_at(path);
     let before = file.daemons.len();
-    let live = prune(file.daemons);
+    let live = prune(file.daemons, None);
     if live.len() != before {
         let pruned = RegistryFile {
             version: REGISTRY_VERSION,
@@ -441,6 +459,29 @@ mod tests {
         let live = read_live_at(&path).expect("read");
         assert_eq!(live.len(), 1, "a restart must not duplicate the project's row");
         assert_eq!(live[0].started_at, e.started_at);
+    }
+
+    #[test]
+    fn registering_drops_a_stale_entry_on_the_same_port_without_probing_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemons.json");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+
+        register_at(&path, &entry("/projects/old", port)).expect("register old");
+        while listener.accept().is_ok() {}
+        register_at(&path, &entry("/projects/new", port)).expect("register new");
+
+        assert!(
+            listener.accept().is_err(),
+            "registering must not open a connection to its own port"
+        );
+        let file: RegistryFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read file"))
+                .expect("parse");
+        assert_eq!(file.daemons.len(), 1);
+        assert_eq!(file.daemons[0].project_root, "/projects/new");
     }
 
     #[test]

@@ -475,8 +475,8 @@ async fn main() -> Result<()> {
             env!("CARGO_PKG_VERSION"),
         )
     });
-    if let Some(entry) = &registry_entry {
-        match registry::register(entry) {
+    if let Some(entry) = registry_entry.clone() {
+        tokio::task::spawn_blocking(move || match registry::register(&entry) {
             Ok(()) => info!(
                 daemon_id = %entry.daemon_id,
                 port = entry.port,
@@ -488,7 +488,7 @@ async fn main() -> Result<()> {
                  guard will fall back to spawning its own daemon (harmless, just an \
                  extra process)"
             ),
-        }
+        });
     }
 
     // Reported to discovery probes as `DaemonInfo.plugin_connected`.
