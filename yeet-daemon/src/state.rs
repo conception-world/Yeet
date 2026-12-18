@@ -1173,6 +1173,14 @@ impl ProjectState {
     /// holding the write lock invoke this for free; a content-only edit must
     /// NOT call it — the writer's signature guard would skip the rewrite anyway,
     /// but keeping the trigger structural avoids waking it needlessly.
+    pub fn rekey_unconfirmed(&mut self, old_prefix: &str, new_prefix: &str) {
+        let moved: Vec<String> = self.unconfirmed_base.iter().filter(|k| k.starts_with(old_prefix)).cloned().collect();
+        for key in moved {
+            self.unconfirmed_base.remove(&key);
+            self.unconfirmed_base.insert(format!("{new_prefix}{}", &key[old_prefix.len()..]));
+        }
+    }
+
     pub fn base_confirmed(&self, path: &str) -> bool {
         !self.unconfirmed_base.contains(path)
             || self.tree_studio.get(path).zip(self.tree_base.get(path)).is_some_and(|(s, b)| s.sha256 == b.sha256)
@@ -1445,10 +1453,9 @@ fn escaped_from(portable: &[String], disk: &str, fs_prefixes: &HashSet<String>) 
     let mut prefix = String::new();
     for (p, d) in portable.iter().zip(&disk_segs) {
         let wanted = format!("{prefix}{}", p.to_lowercase());
-        let ok = *d == p.as_str()
-            || (strip_collision_suffix(&d.to_lowercase()) == p.to_lowercase()
-                && *d != p.as_str()
-                && fs_prefixes.contains(&wanted));
+        let lower = d.to_lowercase();
+        let stripped = strip_collision_suffix(&lower);
+        let ok = *d == p.as_str() || (stripped != lower && stripped == p.to_lowercase() && fs_prefixes.contains(&wanted));
         if !ok {
             return false;
         }

@@ -11,18 +11,30 @@ fn stamp_at(since_epoch: Duration) -> String {
 
 fn is_stamp(name: &str) -> bool {
     let b = name.as_bytes();
-    b.len() == 24 && b[4] == b'-' && b[10] == b'T' && b[23] == b'Z' && b[..4].iter().all(u8::is_ascii_digit)
+    let suffix_ok = b.len() == 24 || (b.len() > 25 && b[24] == b'-' && b[25..].iter().all(u8::is_ascii_digit));
+    b.len() >= 24 && suffix_ok && b[4] == b'-' && b[10] == b'T' && b[23] == b'Z' && b[..4].iter().all(u8::is_ascii_digit)
 }
 
 pub fn save(root: &Path, fs_rel: &str, bytes: &[u8]) -> Result<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let rel = format!(".yeet/backup/{}/{fs_rel}", stamp_at(now));
-    let dest = root.join(&rel);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let stamp = stamp_at(now);
+    for n in 0u32.. {
+        let dir = if n == 0 { stamp.clone() } else { format!("{stamp}-{n}") };
+        let rel = format!(".yeet/backup/{dir}/{fs_rel}");
+        let dest = root.join(&rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut file) => {
+                std::io::Write::write_all(&mut file, bytes).with_context(|| format!("write {}", dest.display()))?;
+                return Ok(rel);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("create {}", dest.display())),
+        }
     }
-    std::fs::write(&dest, bytes).with_context(|| format!("write {}", dest.display()))?;
-    Ok(rel)
+    unreachable!()
 }
 
 pub fn prune(root: &Path, max_age: Duration) -> usize {
@@ -58,6 +70,18 @@ mod tests {
         assert!(is_stamp(&a));
         assert!(a < b);
         assert!(!is_stamp("src"));
+    }
+
+    #[test]
+    fn saves_of_one_path_in_the_same_millisecond_keep_every_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rels: Vec<String> = (0..20).map(|i| save(dir.path(), "src/A.luau", format!("v{i}").as_bytes()).expect("save")).collect();
+        let unique: std::collections::HashSet<&String> = rels.iter().collect();
+        assert_eq!(unique.len(), rels.len(), "{rels:?}");
+        for (i, rel) in rels.iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(dir.path().join(rel)).expect("read"), format!("v{i}"));
+            assert!(is_stamp(rel.split('/').nth(2).expect("stamp")), "{rel}");
+        }
     }
 
     #[test]

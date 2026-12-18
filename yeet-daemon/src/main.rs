@@ -861,6 +861,9 @@ async fn handle_fs_event(
         // Backend error/overflow: re-scan the whole tree and reconcile.
         FileEvent::Rescan => return handle_rescan(state, bcast_tx).await,
     };
+    if state.read().await.rel_raw(&abs_for_meta).is_some_and(|r| r == ".yeet" || r.starts_with(".yeet/")) {
+        return Ok(());
+    }
     if is_meta_file(&abs_for_meta) {
         return handle_meta_event(state, event, bcast_tx).await;
     }
@@ -1134,6 +1137,9 @@ async fn handle_fs_event(
                 }
                 if let Some(base) = guard.tree_base.remove(&old_path) {
                     guard.tree_base.insert(new_path.clone(), base);
+                }
+                if guard.unconfirmed_base.remove(&old_path) {
+                    guard.unconfirmed_base.insert(new_path.clone());
                 }
                 if let Some(studio) = guard.tree_studio.remove(&old_path) {
                     guard.tree_studio.insert(new_path.clone(), studio);
@@ -1557,6 +1563,7 @@ async fn handle_dir_touched(
 
     rekey_tree(&mut guard.tree_fs, &old_prefix, &new_prefix);
     rekey_tree(&mut guard.tree_base, &old_prefix, &new_prefix);
+    guard.rekey_unconfirmed(&old_prefix, &new_prefix);
     rekey_tree(&mut guard.tree_studio, &old_prefix, &new_prefix);
     rekey_meta(&mut guard.meta, &old_prefix, &new_prefix);
     rekey_meta_attributes(&mut guard.meta_attributes, &old_prefix, &new_prefix);
@@ -1994,6 +2001,7 @@ async fn write_to_fs(
         // Studio already holds this content and both sides now agree — advance
         // base immediately (there is nothing to ACK on the Studio side).
         guard.tree_base.insert(path.to_owned(), entry);
+        guard.unconfirmed_base.remove(path);
         guard.meta.entry(path.to_owned()).or_insert(meta);
         guard.pending_applies.remove(path);
         persist_base(&guard)?;
@@ -2240,8 +2248,19 @@ async fn backup_failed(
         },
     )
     .await;
-    bail!(reason)
+    Err(BackupFailed(reason).into())
 }
+
+#[derive(Debug)]
+struct BackupFailed(String);
+
+impl std::fmt::Display for BackupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BackupFailed {}
 
 /// Returns true when `candidate` may safely be removed by the prune
 /// helpers — i.e. it sits strictly under the project root, isn't a Rojo
@@ -3447,6 +3466,45 @@ fn merge_dir_into(from_dir: &Path, into_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn read_unless_missing(abs: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(abs) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::from(e).context(format!("read {}", abs.display()))),
+    }
+}
+
+fn rename_backups(guard: &ProjectState, case: RenameCase, old_abs: &Path, new_abs: &Path, new_path: &str) -> Result<Vec<String>> {
+    let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+    if same(old_abs, new_abs) {
+        return Ok(Vec::new());
+    }
+    let mut saved = Vec::new();
+    if let Some(bytes) = read_unless_missing(new_abs)? {
+        saved.extend(backup_unless_base(guard, new_path, &guard.fs_rel_for(new_path), &bytes)?);
+    }
+    if case != RenameCase::DirToDir
+        && let (Some(old_meta), Some(new_meta)) = (meta_sidecar_abs(old_abs), meta_sidecar_abs(new_abs))
+        && old_meta.is_file()
+        && !same(&old_meta, &new_meta)
+        && let Some(bytes) = read_unless_missing(&new_meta)?
+        && bytes != std::fs::read(&old_meta)?
+    {
+        saved.push(yeet_daemon::backup::save(&guard.root, &guard.rel_raw(&new_meta).unwrap_or_default(), &bytes)?);
+    }
+    if let (RenameCase::DirToDir, Some(old_dir), Some(new_dir)) = (case, old_abs.parent(), new_abs.parent())
+        && old_dir.is_dir()
+        && new_dir.is_dir()
+    {
+        for (abs, bytes) in merge_would_drop(old_dir, new_dir)? {
+            let fs_rel = guard.rel_raw(&abs).unwrap_or_default();
+            let key = guard.relative(&abs).unwrap_or_else(|| fs_rel.clone());
+            saved.extend(backup_unless_base(guard, &key, &fs_rel, &bytes)?);
+        }
+    }
+    Ok(saved)
+}
+
 fn merge_would_drop(from_dir: &Path, into_dir: &Path) -> std::io::Result<Vec<(PathBuf, Vec<u8>)>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(from_dir)? {
@@ -3454,6 +3512,8 @@ fn merge_would_drop(from_dir: &Path, into_dir: &Path) -> std::io::Result<Vec<(Pa
         let (from, to) = (entry.path(), into_dir.join(entry.file_name()));
         if entry.file_type()?.is_dir() {
             out.extend(merge_would_drop(&from, &to)?);
+        } else if to.is_dir() {
+            out.push((from.clone(), std::fs::read(&from)?));
         } else if to.is_file() {
             let bytes = std::fs::read(&from)?;
             if bytes != std::fs::read(&to)? {
@@ -3858,43 +3918,13 @@ async fn handle_studio_renamed(
     // human-readable strings; we surface them to the plugin so the user
     // sees the real failure (OneDrive lock, antivirus, missing source,
     // demote refused — whatever it is) instead of a silent no-op.
-    let same_file = old_abs.to_string_lossy().to_lowercase() == new_abs.to_string_lossy().to_lowercase();
-    let replaced = match std::fs::read(&new_abs) {
-        Ok(bytes) if !same_file => {
-            match backup_unless_base(&guard, &new_path, &guard.fs_rel_for(&new_path), &bytes) {
-                Ok(rel) => rel,
-                Err(e) => {
-                    drop(guard);
-                    return backup_failed(state, &new_path, &e, bcast_tx).await;
-                }
-            }
+    let backups = match rename_backups(&guard, case, &old_abs, &new_abs, &new_path) {
+        Ok(saved) => saved,
+        Err(e) => {
+            drop(guard);
+            return backup_failed(state, &new_path, &e, bcast_tx).await;
         }
-        _ => None,
     };
-    let mut backups: Vec<String> = replaced.into_iter().collect();
-    if let (RenameCase::DirToDir, Some(old_dir), Some(new_dir)) = (case, old_abs.parent(), new_abs.parent())
-        && !same_file
-        && old_dir.is_dir()
-        && new_dir.is_dir()
-    {
-        let dropped = merge_would_drop(old_dir, new_dir).map_err(anyhow::Error::from).and_then(|files| {
-            files
-                .into_iter()
-                .map(|(abs, bytes)| {
-                    let fs_rel = guard.rel_raw(&abs).unwrap_or_default();
-                    let key = guard.relative(&abs).unwrap_or_else(|| fs_rel.clone());
-                    backup_unless_base(&guard, &key, &fs_rel, &bytes)
-                })
-                .collect::<Result<Vec<_>>>()
-        });
-        match dropped {
-            Ok(saved) => backups.extend(saved.into_iter().flatten()),
-            Err(e) => {
-                drop(guard);
-                return backup_failed(state, &old_path, &e, bcast_tx).await;
-            }
-        }
-    }
     let backup_note = (!backups.is_empty()).then(|| backups.join(", "));
     if let Err(reason) =
         perform_rename_io(case, &old_abs, &new_abs, new_meta, &content, &old_path, &new_path)
@@ -3953,6 +3983,7 @@ async fn handle_studio_renamed(
         guard.move_dir_aliases(&old_path, &new_path);
         rekey_tree(&mut guard.tree_fs, &old_dir_prefix, &new_dir_prefix);
         rekey_tree(&mut guard.tree_base, &old_dir_prefix, &new_dir_prefix);
+        guard.rekey_unconfirmed(&old_dir_prefix, &new_dir_prefix);
         rekey_tree(&mut guard.tree_studio, &old_dir_prefix, &new_dir_prefix);
         rekey_meta(&mut guard.meta, &old_dir_prefix, &new_dir_prefix);
         rekey_meta_attributes(&mut guard.meta_attributes, &old_dir_prefix, &new_dir_prefix);
@@ -3972,6 +4003,8 @@ async fn handle_studio_renamed(
     }
     guard.tree_fs.insert(new_path.clone(), new_entry.clone());
     guard.tree_base.insert(new_path.clone(), new_entry.clone());
+    guard.unconfirmed_base.remove(&old_path);
+    guard.unconfirmed_base.remove(&new_path);
     guard.tree_studio.insert(new_path.clone(), new_entry);
     if let Some(meta) = old_meta {
         guard.meta.insert(new_path.clone(), meta);
@@ -5644,6 +5677,7 @@ async fn plugin_session_loop(
                         break;
                     }
                     if let Err(e) = dispatched
+                        && !e.chain().any(<dyn std::error::Error>::is::<BackupFailed>)
                     {
                         warn!(%peer, error = ?e, "client frame handling failed");
                         // Surface the failure to the plugin dock instead of

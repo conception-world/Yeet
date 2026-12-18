@@ -118,3 +118,14 @@ async fn a_pulled_escaped_name_pairs_with_the_unpaired_studio_script_instead_of_
     assert!(conflict, "the paired script should surface as a conflict: {:?}", plugin.frames);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_that_differ_only_in_case_are_not_paired_as_escapes() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 1\n"), ("src/Stringutil.luau", "return 'branch'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = studio_with(&daemon, &[("src/A.luau", "return 1\n"), ("src/StringUtil.luau", "return 'place'\n")]).await?;
+    let preview = plugin.report_snapshot().await?;
+    let paths: Vec<&str> = preview["entries"].as_array().into_iter().flatten().filter_map(|e| e["path"].as_str()).collect();
+    assert!(paths.contains(&"src/Stringutil.luau") && paths.contains(&"src/StringUtil.luau"), "{paths:?}");
+    Ok(())
+}

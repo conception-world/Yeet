@@ -135,6 +135,52 @@ async fn studio_folder_rename_onto_an_existing_folder_keeps_a_copy_of_the_droppe
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn studio_rename_onto_an_existing_file_keeps_a_copy_of_its_meta_sidecar() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'a'\n"), ("src/A.meta.json", "{\"attributes\":{\"From\":\"a\"}}")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.ack = false;
+    ws.write("src/B.luau", b"return 'b'\n");
+    ws.write("src/B.meta.json", b"{\"attributes\":{\"Precious\":true}}");
+    plugin.rename("src/A.luau", "src/B.luau", "return 'a'\n").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_millis(1200)).await;
+    let copies = backups_of(&ws, "src/B.meta.json");
+    assert_eq!(copies.len(), 1, "the replaced sidecar was not backed up; disk = {:?}, found {copies:?}", ws.read("src/B.meta.json"));
+    assert_eq!(copies[0].1, "{\"attributes\":{\"Precious\":true}}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn studio_folder_rename_onto_a_folder_holding_a_directory_of_the_same_name_keeps_the_child() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A/init.luau", "return 'a'\n"), ("src/A/Child.luau", "return 'a child'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.ack = false;
+    ws.write("src/B/Child.luau/Inner.luau", b"return 'inner'\n");
+    ws.write("src/A/Child.luau", b"return 'unsynced a child'\n");
+    plugin.rename("src/A/init.luau", "src/B/init.luau", "return 'a'\n").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_millis(1200)).await;
+    let copies = backups_of(&ws, "src/A/Child.luau");
+    let kept = ws.read("src/A/Child.luau").is_some();
+    assert!(kept || copies.iter().any(|(_, t)| t == "return 'unsynced a child'\n"), "the source child was dropped without a backup: {copies:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_under_the_yeet_folder_never_reach_the_plugin() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 1\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.frames.clear();
+    ws.write(".yeet/backup/2026-01-01T00-00-00.000Z/src/Foo.luau", b"return 'foo'\n");
+    ws.write(".yeet/backup/2026-01-01T00-00-00.000Z/src/Foo.meta.json", br#"{"attributes": {"Speed": {"type": "number", "value": 16}}}"#);
+    plugin.pump(Duration::from_millis(400), Duration::from_millis(1500)).await;
+    let leaked: Vec<&Value> = plugin.frames.iter().filter(|v| v.to_string().contains(".yeet")).collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn creating_a_new_file_makes_no_backup() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 'same'\n")])?;
     let daemon = ws.start()?;
@@ -158,6 +204,8 @@ async fn a_failed_backup_keeps_the_file_and_reports_a_sync_error() -> Result<()>
         .await;
     assert!(err.is_ok(), "no sync_error for the delete whose backup failed");
     plugin.pump(Duration::from_millis(300), Duration::from_millis(600)).await;
+    let errors: Vec<&Value> = plugin.frames.iter().filter(|v| v["type"] == "sync_error").collect();
+    assert_eq!(errors.len(), 1, "one failed backup must raise one sync_error: {errors:?}");
     assert_eq!(ws.read("src/A.luau").as_deref(), Some("return 'precious'\n"), "file deleted without a backup");
     Ok(())
 }
@@ -301,5 +349,38 @@ async fn push_log_counts_the_plugin_that_receives_the_frame() -> Result<()> {
     let lines = daemon.log_lines("push_to_studio: broadcasting");
     assert!(!lines.is_empty());
     assert!(lines.iter().all(|l| l.contains("plugins_attached=1")), "{lines:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn once_a_studio_edit_lands_the_base_counts_as_confirmed() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'disk'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    for i in 0..3 {
+        let content = format!("return 'studio {i}'\n");
+        plugin.edit("src/A.luau", &content).await?;
+        let landed = eventually(Duration::from_secs(3), || ws.read("src/A.luau").as_deref() == Some(content.as_str())).await;
+        assert!(landed.is_some(), "edit {i} never reached disk");
+        plugin.pump(Duration::from_millis(200), Duration::from_millis(500)).await;
+    }
+    let copies = backups_of(&ws, "src/A.luau");
+    assert_eq!(copies.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), vec!["return 'disk'\n"], "{copies:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renaming_a_file_on_disk_keeps_its_base_unconfirmed() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'disk'\n"), ("src/Other.luau", "return 'o'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.ack = false;
+    std::fs::rename(ws.abs("src/A.luau"), ws.abs("src/B.luau"))?;
+    plugin.wait_for(Duration::from_secs(3), |v| v["type"] == "file_renamed" && v["new_path"] == "src/B.luau").await?;
+    plugin.files.clear();
+    plugin.files.insert("src/B.luau".into(), "return 'studio'\n".into());
+    plugin.files.insert("src/Other.luau".into(), "return 'o'\n".into());
+    let preview = rows(&plugin.report_snapshot().await?);
+    assert_eq!(preview.get("src/B.luau"), Some(&row("unknown", None)), "{preview:?}");
     Ok(())
 }
