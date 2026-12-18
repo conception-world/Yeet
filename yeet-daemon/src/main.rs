@@ -5028,6 +5028,9 @@ async fn run_plugin_session(
     };
 
     let (session, delivered, mut outbox_rx) = if let Some((session, delivered, rx)) = resumed {
+        PLUGIN_SESSION
+            .scope(session.clone(), merge_resume_snapshot(&state, snapshot, &bcast_tx))
+            .await;
         let (frames, last) = state
             .read()
             .await
@@ -5111,6 +5114,24 @@ async fn run_plugin_session(
     state.write().await.detach_plugin_session(&session);
     info!(%peer, "plugin disconnected");
     result
+}
+
+async fn merge_resume_snapshot(
+    state: &SharedState,
+    snapshot: Vec<StudioFileSnapshot>,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+) {
+    for snap in snapshot {
+        if state.read().await.studio_intent_sha(&snap.path) == Some(snap.sha256.as_str()) {
+            continue;
+        }
+        let path = snap.path.clone();
+        if let Err(e) =
+            handle_studio_changed(state, snap.path, snap.content, snap.sha256, Some(snap.kind), false, bcast_tx).await
+        {
+            warn!(path = %path, error = ?e, "resume snapshot entry could not be merged");
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

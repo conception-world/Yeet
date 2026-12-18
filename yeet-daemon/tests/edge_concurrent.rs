@@ -297,7 +297,6 @@ async fn second_studio_snapshot_report_does_not_wipe_the_first_studios_tree() ->
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: resume path ignores the hello studio_snapshot"]
 async fn resume_hello_snapshot_carrying_an_offline_studio_edit_reaches_disk() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "a0")])?;
     let daemon = ws.start()?;
