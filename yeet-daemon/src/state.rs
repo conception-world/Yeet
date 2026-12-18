@@ -1470,10 +1470,16 @@ pub fn map_through_aliases<'a>(path: &str, pairs: impl Iterator<Item = (&'a str,
 }
 
 fn load_name_aliases(root: &Path) -> BTreeMap<String, String> {
-    std::fs::read(root.join(NAME_ALIASES_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    let path = root.join(NAME_ALIASES_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        let aside = path.with_extension("json.corrupt");
+        tracing::warn!(error = %e, aside = %aside.display(), "name aliases unreadable; set aside and starting empty");
+        let _ = std::fs::rename(&path, &aside);
+        BTreeMap::new()
+    })
 }
 
 fn save_name_aliases(root: &Path, aliases: &BTreeMap<String, String>) -> Result<()> {
@@ -1481,8 +1487,9 @@ fn save_name_aliases(root: &Path, aliases: &BTreeMap<String, String>) -> Result<
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
     }
-    std::fs::write(&path, serde_json::to_vec_pretty(aliases)?)
-        .with_context(|| format!("write {}", path.display()))
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(aliases)?).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
 }
 
 /// Writes `id` to `<root>/.yeet/session.json`. Failure is non-fatal — the
@@ -1655,6 +1662,26 @@ mod tests {
         assert!(!load_name_aliases(root).contains_key("src/CON/A.luau"), "the release is persisted");
         assert_eq!(state.relative(&root.join("src/_CON/A.luau")).as_deref(), Some("src/_CON/A.luau"));
         assert!(state.name_aliases.contains_key("src/data/B.luau"), "a live key keeps its alias");
+    }
+
+    #[test]
+    fn a_corrupt_alias_file_is_set_aside_not_silently_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"T","tree":{"ReplicatedStorage":{"$path":"src"}}}"#,
+        )
+        .expect("write project");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(root.join(".yeet")).expect("mkdir .yeet");
+        std::fs::write(root.join(NAME_ALIASES_FILE), "{ \"src/CON.luau\": ").expect("write aliases");
+        let project = Project::load(&root.join("default.project.json")).expect("load project");
+        let mut state = ProjectState::bootstrap(root, project, false, false).expect("bootstrap");
+        state.claim_disk_name("src/AUX.luau", None);
+        let kept = std::fs::read_to_string(root.join(".yeet/name-aliases.json.corrupt")).expect("corrupt file kept");
+        assert_eq!(kept, "{ \"src/CON.luau\": ");
+        assert!(load_name_aliases(root).contains_key("src/AUX.luau"));
     }
 
     #[test]
