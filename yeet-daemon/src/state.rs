@@ -835,7 +835,7 @@ impl ProjectState {
     /// discovery needs the raw form because a package dir and its project file
     /// sit above the `$path` prefix (so collapsing them would be a no-op) —
     /// keeping this separate avoids depending on that coincidence.
-    fn rel_raw(&self, abs: &Path) -> Option<String> {
+    pub fn rel_raw(&self, abs: &Path) -> Option<String> {
         let rel = abs.strip_prefix(&self.root).ok()?;
         let mut s = String::with_capacity(rel.as_os_str().len());
         for (i, comp) in rel.components().enumerate() {

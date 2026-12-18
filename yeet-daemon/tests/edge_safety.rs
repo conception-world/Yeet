@@ -108,6 +108,29 @@ async fn studio_rename_onto_an_existing_disk_file_keeps_a_copy_of_it() -> Result
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn studio_folder_rename_onto_an_existing_folder_keeps_a_copy_of_the_dropped_child() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A/init.luau", "return 'a'\n"), ("src/A/Child.luau", "return 'a child'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.ack = false;
+    ws.write("src/B/Child.luau", b"return 'precious b child'\n");
+    ws.write("src/A/Child.luau", b"return 'unsynced a child'\n");
+    plugin.rename("src/A/init.luau", "src/B/init.luau", "return 'a'\n").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_millis(1200)).await;
+    let copies = backups_of(&ws, "src/A/Child.luau");
+    assert_eq!(
+        copies.len(),
+        1,
+        "the dropped source child was not backed up; disk A/Child = {:?}, B/Child = {:?}, found {copies:?}",
+        ws.read("src/A/Child.luau"),
+        ws.read("src/B/Child.luau")
+    );
+    assert_eq!(copies[0].1, "return 'unsynced a child'\n");
+    assert_eq!(ws.read("src/B/Child.luau").as_deref(), Some("return 'precious b child'\n"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn creating_a_new_file_makes_no_backup() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 'same'\n")])?;
     let daemon = ws.start()?;

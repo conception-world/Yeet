@@ -3401,6 +3401,23 @@ fn merge_dir_into(from_dir: &Path, into_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn merge_would_drop(from_dir: &Path, into_dir: &Path) -> std::io::Result<Vec<(PathBuf, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(from_dir)? {
+        let entry = entry?;
+        let (from, to) = (entry.path(), into_dir.join(entry.file_name()));
+        if entry.file_type()?.is_dir() {
+            out.extend(merge_would_drop(&from, &to)?);
+        } else if to.is_file() {
+            let bytes = std::fs::read(&from)?;
+            if bytes != std::fs::read(&to)? {
+                out.push((from, bytes));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Performs every disk mutation for `handle_studio_renamed` and returns
 /// a `String` error on the first failure. The async caller catches the
 /// `Err` and emits a `SyncError` over the WebSocket so the plugin dock
@@ -3808,6 +3825,31 @@ async fn handle_studio_renamed(
         }
         _ => None,
     };
+    let mut backups: Vec<String> = replaced.into_iter().collect();
+    if let (RenameCase::DirToDir, Some(old_dir), Some(new_dir)) = (case, old_abs.parent(), new_abs.parent())
+        && !same_file
+        && old_dir.is_dir()
+        && new_dir.is_dir()
+    {
+        let dropped = merge_would_drop(old_dir, new_dir).map_err(anyhow::Error::from).and_then(|files| {
+            files
+                .into_iter()
+                .map(|(abs, bytes)| {
+                    let fs_rel = guard.rel_raw(&abs).unwrap_or_default();
+                    let key = guard.relative(&abs).unwrap_or_else(|| fs_rel.clone());
+                    backup_unless_base(&guard, &key, &fs_rel, &bytes)
+                })
+                .collect::<Result<Vec<_>>>()
+        });
+        match dropped {
+            Ok(saved) => backups.extend(saved.into_iter().flatten()),
+            Err(e) => {
+                drop(guard);
+                return backup_failed(state, &old_path, &e, bcast_tx).await;
+            }
+        }
+    }
+    let backup_note = (!backups.is_empty()).then(|| backups.join(", "));
     if let Err(reason) =
         perform_rename_io(case, &old_abs, &new_abs, new_meta, &content, &old_path, &new_path)
     {
@@ -3920,7 +3962,7 @@ async fn handle_studio_renamed(
             sha_before: Some(&old_path),
             sha_after: Some(&actual_sha),
             session_id: &session_id,
-            note: replaced.as_deref(),
+            note: backup_note.as_deref(),
         },
     );
 
