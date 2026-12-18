@@ -70,6 +70,33 @@ local env = setmetatable({
 }, { __index = getfenv() })
 local Discovery = luau.load(fs.readFile("src/net/Discovery.luau"), { debugName = "Discovery", environment = env })()
 
+local function scan(options)
+	local entries = nil
+	local started = os.clock()
+	Discovery.scan(options, function(found)
+		entries = found
+	end)
+	while entries == nil do
+		task.wait(0.02)
+	end
+	return entries, os.clock() - started
+end
+
+do
+	local entries, elapsed = scan({
+		preferredPorts = { LIVE_PORT },
+		stopWhen = function(entry)
+			return entry.daemonId == "abc"
+		end,
+	})
+	local ok = #entries == 1 and entries[1].port == LIVE_PORT and elapsed < 1
+	print((if ok then "ok   " else "FAIL ") .. `remembered port answers first and the scan stops ({string.format("%.2f", elapsed)} s)`)
+	if not ok then
+		error("preferred port scan was slow or wrong")
+	end
+	task.wait(DEAD_PORT_SETTLE_SEC + 0.2)
+end
+
 local result = nil
 local started = os.clock()
 Discovery.scan({ reservedClients = 1 }, function(entries)

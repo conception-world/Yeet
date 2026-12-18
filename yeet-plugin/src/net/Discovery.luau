@@ -68,6 +68,8 @@ export type Options = {
 	-- runner and no console we can inspect.
 	log: ((string) -> ())?,
 	reservedClients: number?,
+	preferredPorts: { number }?,
+	stopWhen: ((DaemonEntry) -> boolean)?,
 }
 
 export type Handle = {
@@ -289,6 +291,11 @@ function Discovery.scan(
 						pcall(onProgress, entry)
 					end
 					settleOne(string.format("found %s", entry.projectName))
+					local stopWhen = opts.stopWhen
+					if stopWhen ~= nil and stopWhen(entry) then
+						trace(string.format("[discovery] :%d is the project we want; stopping early", port))
+						finish()
+					end
 					return
 				end
 				-- Anything else (an old daemon's `auth_rejected`, a non-Yeet
@@ -356,8 +363,20 @@ function Discovery.scan(
 		-- because Studio would not create another client goes back on the end
 		-- so a smaller batch can retry it.
 		local pending: { number } = {}
+		local queued: { [number]: boolean } = {}
+		local preferred: { number } = opts.preferredPorts or {}
+		for _, port in preferred do
+			if not queued[port] then
+				queued[port] = true
+				table.insert(pending, port)
+			end
+		end
 		for offset = 0, PORT_WINDOW_SIZE - 1 do
-			table.insert(pending, PORT_WINDOW_BASE + offset)
+			local port = PORT_WINDOW_BASE + offset
+			if not queued[port] then
+				queued[port] = true
+				table.insert(pending, port)
+			end
 		end
 		-- Adapts downward when Studio refuses concurrent clients. Never adapts
 		-- back up within a scan: having found a ceiling, re-testing it every
@@ -409,7 +428,7 @@ function Discovery.scan(
 			-- Studio never signals a dead loopback port — without it every
 			-- batch would cost the full budget.
 			local hardDeadline = os.clock() + PROBE_TIMEOUT_SEC + 1
-			while not batchDone and not cancelled and os.clock() < hardDeadline do
+			while not batchDone and not cancelled and not settled and os.clock() < hardDeadline do
 				local seenAt = firstSettleAt
 				if seenAt ~= nil and os.clock() - seenAt > FAST_SETTLE_GRACE_SEC then
 					break

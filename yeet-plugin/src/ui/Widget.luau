@@ -291,6 +291,14 @@ local function lastDaemonKey(): string
 	return "yeet_lastDaemon_" .. tostring(placeId)
 end
 
+local function lastPortKey(): string
+	return (string.gsub(lastDaemonKey(), "^yeet_lastDaemon_", "yeet_lastDaemonPort_"))
+end
+
+local function portOf(url: string): number?
+	return tonumber(string.match(url, ":(%d+)/?$"))
+end
+
 -- Drops the pre-multi-place global token once, on plugin load.
 --
 -- Not migrated to a per-project key, because there is no way to know which
@@ -852,7 +860,7 @@ function Widget.applySettings(self: Widget, s: {
         return
       end
       self:_onConnectPressed()
-    end)
+    end, true)
   elseif not self.didInitialScan then
     -- Auto-connect is off, so nothing else would populate the picker. Scan once
     -- on the first apply (plugin load) so the list is already filled when the
@@ -979,7 +987,7 @@ end
 -- `_startScan` with a callback that runs once the scan has completed and the
 -- remembered selection has been restored. Used by auto-connect, which must not
 -- pick a daemon before discovery has had its say.
-function Widget._startScanThen(self: Widget, afterScan: (() -> ())?)
+function Widget._startScanThen(self: Widget, afterScan: (() -> ())?, stopAtRemembered: boolean?)
   self.didInitialScan = true
 
   -- Generation counter. `Discovery.cancel` deliberately still fires
@@ -1013,10 +1021,18 @@ function Widget._startScanThen(self: Widget, afterScan: (() -> ())?)
   -- daemons, and the empty state should say so.
   local httpFailures = 0
   local verbose = self.settings.verboseLogging
+  local rememberedId = Settings.readWrapped(self.plugin, lastDaemonKey())
+  local rememberedPort = Settings.readWrapped(self.plugin, lastPortKey())
 
   local handle = Discovery.scan({
     skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck,
     reservedClients = if self.connection ~= nil then 1 else 0,
+    preferredPorts = if typeof(rememberedPort) == "number" then { rememberedPort } else nil,
+    stopWhen = if stopAtRemembered == true and typeof(rememberedId) == "string" and rememberedId ~= ""
+      then function(entry: DaemonEntry): boolean
+        return entry.daemonId == rememberedId
+      end
+      else nil,
     log = function(message: string)
       if message:find("HTTP requests are disabled", 1, true) ~= nil then
         httpFailures += 1
@@ -1044,11 +1060,10 @@ function Widget._startScanThen(self: Widget, afterScan: (() -> ())?)
     -- falling back to the first result is how a user ends up syncing the wrong
     -- project, which is the exact failure this picker exists to prevent.
     if self.selectedDaemonId == nil then
-      local remembered = Settings.readWrapped(self.plugin, lastDaemonKey())
-      if typeof(remembered) == "string" and remembered ~= "" then
+      if typeof(rememberedId) == "string" and rememberedId ~= "" then
         for _, entry in entries do
-          if entry.daemonId == remembered then
-            self.selectedDaemonId = remembered
+          if entry.daemonId == rememberedId then
+            self.selectedDaemonId = rememberedId
             break
           end
         end
@@ -1718,6 +1733,7 @@ function Widget._onConnectPressed(self: Widget)
     for _, entry in self.daemons do
       if entry.daemonId == selectedId then
         url = entry.url
+        Settings.writeWrapped(self.plugin, lastPortKey(), entry.port)
         -- Known before the socket opens, so the Hello can carry this project's
         -- stored token on the very first attempt instead of re-pairing once.
         connectionDaemonId = selectedId
@@ -1743,11 +1759,19 @@ function Widget._onConnectPressed(self: Widget)
         resolved(nil)
         return nil
       end
-      local scan = Discovery.scan({ skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck }, function(entries: { DaemonEntry })
+      local currentPort = portOf(currentUrl)
+      local scan = Discovery.scan({
+        skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck,
+        preferredPorts = if currentPort ~= nil then { currentPort } else nil,
+        stopWhen = function(entry: DaemonEntry): boolean
+          return entry.daemonId == daemonId
+        end,
+      }, function(entries: { DaemonEntry })
         for _, entry in entries do
           if entry.daemonId == daemonId then
             if entry.url ~= currentUrl then
               self:_appendLog(`{entry.projectName} daemon moved to {entry.url}`)
+              Settings.writeWrapped(self.plugin, lastPortKey(), entry.port)
             end
             resolved(entry.url)
             return
