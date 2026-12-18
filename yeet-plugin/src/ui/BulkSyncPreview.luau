@@ -120,14 +120,15 @@ local defaultChoice = BulkSyncChoices.defaultChoice
 
 local function sideLabel(entry: Entry): (string, Color3)
   local side = BulkSyncChoices.changedSide(entry)
+  local text = BulkSyncChoices.sideText(entry)
   if side == "studio" then
-    return "changed in Studio", theme.colors.accentStudio
+    return text, theme.colors.accentStudio
   elseif side == "disk" then
-    return "changed on disk", theme.colors.accentIde
+    return text, theme.colors.accentIde
   elseif side == "both" then
-    return "changed on both sides", theme.colors.accentDecline
+    return text, theme.colors.accentDecline
   end
-  return "pick a side", theme.colors.accentWarning
+  return text, theme.colors.accentWarning
 end
 
 -- ─── Components ───────────────────────────────────────────────────────────

@@ -26,6 +26,36 @@ function BulkSyncChoices.changedSide(entry: Entry): ChangedSide
 	return "unknown"
 end
 
+local SIDE_TEXT: { [string]: { [ChangedSide]: string } } = {
+	modified = {
+		studio = "changed in Studio",
+		disk = "changed on disk",
+		both = "changed on both sides",
+		unknown = "pick a side",
+	},
+	studio_only = {
+		studio = "new in Studio",
+		disk = "missing on disk",
+		both = "changed in Studio, missing on disk",
+		unknown = "only in Studio",
+	},
+	ide_only = {
+		studio = "missing in Studio",
+		disk = "new on disk",
+		both = "changed on disk, missing in Studio",
+		unknown = "only on disk",
+	},
+}
+
+function BulkSyncChoices.sideText(entry: Entry): string
+	local side = BulkSyncChoices.changedSide(entry)
+	local byStatus = SIDE_TEXT[entry.status]
+	if byStatus == nil then
+		return "pick a side"
+	end
+	return byStatus[side]
+end
+
 function BulkSyncChoices.actionFor(status: string, choice: Choice): Action
 	if choice == "ignore" then
 		return "skip"

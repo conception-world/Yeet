@@ -63,6 +63,13 @@ check("resolve all as IDE never deletes a studio only script", Choices.bulkChoic
 check("resolve all as IDE pulls an ide only file", Choices.bulkChoice("ide_only", "ide") == "ide")
 check("resolve all as Ignore skips every row", Choices.bulkChoice("ide_only", "ignore") == "ignore")
 
+check("an ide only file whose base Studio never had reads missing in Studio", Choices.sideText(entry("ide_only", "studio")) == "missing in Studio")
+check("an ide only file of unknown history reads only on disk", Choices.sideText(entry("ide_only", "unknown")) == "only on disk")
+check("a studio only script deleted on disk reads missing on disk", Choices.sideText(entry("studio_only", "disk")) == "missing on disk")
+check("a studio only script of unknown history reads only in Studio", Choices.sideText(entry("studio_only", nil)) == "only in Studio")
+check("a modified file changed in Studio says so", Choices.sideText(entry("modified", "studio")) == "changed in Studio")
+check("a modified file of unknown history asks for a side", Choices.sideText(entry("modified", "unknown")) == "pick a side")
+
 if failures > 0 then
 	error(`{failures} check(s) failed`)
 end
