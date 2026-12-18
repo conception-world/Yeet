@@ -5711,42 +5711,24 @@ async fn start_bulk_sync_preview(
         for path in &paths {
             let studio = guard.tree_studio.get(*path);
             let fs = guard.tree_fs.get(*path);
-            match (studio, fs) {
-                (Some(s), Some(f)) => {
-                    if s.sha256 != f.sha256 {
-                        count_modified += 1;
-                        entries.push(BulkSyncEntry {
-                            path: (*path).clone(),
-                            status: BulkSyncEntryStatus::Modified,
-                            studio_content: Some(s.content.clone()),
-                            fs_content: Some(f.content.clone()),
-                        });
-                    } else {
+            let base = guard.tree_base.get(*path);
+            match BulkSyncEntry::new((*path).clone(), studio, fs, base) {
+                Some(entry) => {
+                    match entry.status {
+                        BulkSyncEntryStatus::Modified => count_modified += 1,
+                        BulkSyncEntryStatus::StudioOnly => count_studio_only += 1,
+                        BulkSyncEntryStatus::IdeOnly => count_ide_only += 1,
+                    }
+                    entries.push(entry);
+                }
+                None => {
+                    if let Some(f) = fs {
                         count_in_sync += 1;
-                        if guard.tree_base.get(*path).map(|b| &b.sha256) != Some(&f.sha256) {
+                        if base.map(|b| &b.sha256) != Some(&f.sha256) {
                             agreed.push(((*path).clone(), f.clone()));
                         }
                     }
                 }
-                (Some(s), None) => {
-                    count_studio_only += 1;
-                    entries.push(BulkSyncEntry {
-                        path: (*path).clone(),
-                        status: BulkSyncEntryStatus::StudioOnly,
-                        studio_content: Some(s.content.clone()),
-                        fs_content: None,
-                    });
-                }
-                (None, Some(f)) => {
-                    count_ide_only += 1;
-                    entries.push(BulkSyncEntry {
-                        path: (*path).clone(),
-                        status: BulkSyncEntryStatus::IdeOnly,
-                        studio_content: None,
-                        fs_content: Some(f.content.clone()),
-                    });
-                }
-                (None, None) => {}
             }
         }
         info!(
@@ -7460,6 +7442,79 @@ mod bulk_tests {
         handle_file_applied(&env.state, path.to_owned(), sha, &env.bcast_tx)
             .await
             .expect("apply ack");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_preview_says_which_side_moved_since_base_and_only_suggests_non_destructive_moves() {
+        let env = make_env(&[
+            ("src/DiskEdit.luau", "disk"),
+            ("src/StudioEdit.luau", "a"),
+            ("src/Both.luau", "disk"),
+            ("src/NoBase.luau", "disk"),
+            ("src/NewDisk.luau", "a"),
+            ("src/GoneInStudio.luau", "a"),
+        ])
+        .await;
+        let entry = |c: &str| TreeEntry {
+            kind: ScriptKind::ModuleScript,
+            content: c.to_owned(),
+            sha256: yeet_daemon::state::sha256_hex(c.as_bytes()),
+        };
+        {
+            let mut guard = env.state.write().await;
+            guard.tree_studio.clear();
+            guard.tree_base.clear();
+            for (path, base, studio) in [
+                ("src/DiskEdit.luau", Some("a"), Some("a")),
+                ("src/StudioEdit.luau", Some("a"), Some("studio")),
+                ("src/Both.luau", Some("a"), Some("studio")),
+                ("src/NoBase.luau", None, Some("studio")),
+                ("src/NewDisk.luau", None, None),
+                ("src/GoneInStudio.luau", Some("a"), None),
+                ("src/NewStudio.luau", None, Some("a")),
+                ("src/GoneOnDisk.luau", Some("a"), Some("a")),
+                ("src/GoneOnDiskEdited.luau", Some("a"), Some("studio")),
+            ] {
+                if let Some(b) = base {
+                    guard.tree_base.insert(path.to_owned(), entry(b));
+                }
+                if let Some(s) = studio {
+                    guard.tree_studio.insert(path.to_owned(), entry(s));
+                }
+            }
+        }
+        let mut rx = env.bcast_tx.subscribe();
+        super::start_bulk_sync_preview(&env.state, &env.bcast_tx, super::BulkDirection::Bootstrap)
+            .await
+            .expect("preview");
+        let preview = drain(&mut rx)
+            .await
+            .into_iter()
+            .find(|m| matches!(m, ServerMsg::BulkSyncPreview { .. }))
+            .expect("preview frame");
+        let json = serde_json::to_value(&preview).expect("json");
+        let rows: std::collections::HashMap<String, serde_json::Value> = json["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|e| (e["path"].as_str().expect("path").to_owned(), e.clone()))
+            .collect();
+        let check = |path: &str, side: &str, action: Option<&str>, conflict: bool| {
+            let row = &rows[path];
+            assert_eq!(row["changed_side"], side, "{path}: {row}");
+            assert_eq!(row["suggested_action"].as_str(), action, "{path}: {row}");
+            assert_eq!(row["conflict"], conflict, "{path}: {row}");
+            assert!(row["status"].is_string(), "{path}: old fields stay");
+        };
+        check("src/DiskEdit.luau", "disk", Some("keep_ide"), false);
+        check("src/StudioEdit.luau", "studio", Some("keep_studio"), false);
+        check("src/Both.luau", "both", None, true);
+        check("src/NoBase.luau", "unknown", None, true);
+        check("src/NewDisk.luau", "disk", Some("pull_to_studio"), false);
+        check("src/GoneInStudio.luau", "studio", None, false);
+        check("src/NewStudio.luau", "studio", Some("push_to_ide"), false);
+        check("src/GoneOnDisk.luau", "disk", None, false);
+        check("src/GoneOnDiskEdited.luau", "both", None, true);
     }
 
     // ─── KeepStudio: Studio content overwrites disk ──────────────────────

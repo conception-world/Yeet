@@ -318,6 +318,63 @@ pub struct BulkSyncEntry {
     /// Present whenever disk has a version. Absent for `StudioOnly`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fs_content: Option<String>,
+    pub changed_side: ChangedSide,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_action: Option<BulkSyncAction>,
+    pub conflict: bool,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangedSide {
+    Studio,
+    Disk,
+    Both,
+    Unknown,
+}
+
+impl BulkSyncEntry {
+    pub fn new(
+        path: String,
+        studio: Option<&crate::tree::TreeEntry>,
+        fs: Option<&crate::tree::TreeEntry>,
+        base: Option<&crate::tree::TreeEntry>,
+    ) -> Option<Self> {
+        let (studio_sha, fs_sha, base_sha) = (
+            studio.map(|e| e.sha256.as_str()),
+            fs.map(|e| e.sha256.as_str()),
+            base.map(|e| e.sha256.as_str()),
+        );
+        let (status, changed_side, suggested_action) = match (studio_sha, fs_sha) {
+            (None, None) => return None,
+            (Some(s), Some(f)) if s == f => return None,
+            (Some(s), Some(f)) => match base_sha {
+                None => (BulkSyncEntryStatus::Modified, ChangedSide::Unknown, None),
+                Some(b) if b == s => (BulkSyncEntryStatus::Modified, ChangedSide::Disk, Some(BulkSyncAction::KeepIde)),
+                Some(b) if b == f => (BulkSyncEntryStatus::Modified, ChangedSide::Studio, Some(BulkSyncAction::KeepStudio)),
+                Some(_) => (BulkSyncEntryStatus::Modified, ChangedSide::Both, None),
+            },
+            (Some(s), None) => match base_sha {
+                None => (BulkSyncEntryStatus::StudioOnly, ChangedSide::Studio, Some(BulkSyncAction::PushToIde)),
+                Some(b) if b == s => (BulkSyncEntryStatus::StudioOnly, ChangedSide::Disk, None),
+                Some(_) => (BulkSyncEntryStatus::StudioOnly, ChangedSide::Both, None),
+            },
+            (None, Some(f)) => match base_sha {
+                None => (BulkSyncEntryStatus::IdeOnly, ChangedSide::Disk, Some(BulkSyncAction::PullToStudio)),
+                Some(b) if b == f => (BulkSyncEntryStatus::IdeOnly, ChangedSide::Studio, None),
+                Some(_) => (BulkSyncEntryStatus::IdeOnly, ChangedSide::Both, None),
+            },
+        };
+        Some(Self {
+            path,
+            status,
+            studio_content: studio.map(|e| e.content.clone()),
+            fs_content: fs.map(|e| e.content.clone()),
+            conflict: matches!(changed_side, ChangedSide::Both | ChangedSide::Unknown),
+            changed_side,
+            suggested_action,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
