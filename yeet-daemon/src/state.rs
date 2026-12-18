@@ -910,6 +910,61 @@ pub fn encode_for_disk(canonical: &str, meta: FileMeta) -> String {
     }
 }
 
+pub fn encode_preserving_line_endings(previous_raw: &str, canonical: &str, meta: FileMeta) -> String {
+    let previous = previous_raw.strip_prefix('\u{feff}').unwrap_or(previous_raw);
+    let previous_lines: Vec<&str> = previous.split_inclusive('\n').collect();
+    let ending_of = |line: &str| -> &'static str {
+        if line.ends_with("\r\n") {
+            "\r\n"
+        } else if line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        }
+    };
+    let previous_canonical: String = previous_lines
+        .iter()
+        .map(|line| match ending_of(line) {
+            "\r\n" => format!("{}\n", &line[..line.len() - 2]),
+            _ => (*line).to_owned(),
+        })
+        .collect();
+    let new_lines: Vec<&str> = canonical.split_inclusive('\n').collect();
+    let default_ending = match meta.line_ending {
+        LineEnding::Crlf => "\r\n",
+        LineEnding::Lf => "\n",
+    };
+    let mut endings: Vec<&str> = vec![default_ending; new_lines.len()];
+    let diff = similar::TextDiff::from_lines(previous_canonical.as_str(), canonical);
+    for op in diff.ops() {
+        let (old_start, old_len, new_start, new_len) = match *op {
+            similar::DiffOp::Equal { old_index, new_index, len } => (old_index, len, new_index, len),
+            similar::DiffOp::Replace { old_index, old_len, new_index, new_len } => (old_index, old_len, new_index, new_len),
+            _ => continue,
+        };
+        for k in 0..old_len.min(new_len) {
+            let ending = ending_of(previous_lines[old_start + k]);
+            if !ending.is_empty() {
+                endings[new_start + k] = ending;
+            }
+        }
+    }
+    let mut out = String::with_capacity(canonical.len() + new_lines.len() + 3);
+    if meta.has_bom {
+        out.push('\u{feff}');
+    }
+    for (line, ending) in new_lines.iter().zip(endings) {
+        match line.strip_suffix('\n') {
+            Some(text) => {
+                out.push_str(text);
+                out.push_str(ending);
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex::encode(digest)
@@ -1052,6 +1107,19 @@ fn persist_session_id(root: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_preserving_line_endings_keeps_untouched_lines() {
+        let crlf = FileMeta { line_ending: LineEnding::Crlf, has_bom: false };
+        let lf = FileMeta { line_ending: LineEnding::Lf, has_bom: true };
+        let previous = "local a = 1\r\nlocal b = 2\nreturn a + b\r\n";
+        assert_eq!(
+            encode_preserving_line_endings(previous, "local a = 10\nlocal b = 2\nlocal c = 3\nreturn a + b\n", crlf),
+            "local a = 10\r\nlocal b = 2\nlocal c = 3\r\nreturn a + b\r\n"
+        );
+        assert_eq!(encode_preserving_line_endings("\u{feff}x\n", "y\nz", lf), "\u{feff}y\nz");
+        assert_eq!(encode_preserving_line_endings("", "a\nb\n", crlf), "a\r\nb\r\n");
+    }
 
     #[test]
     fn bootstrap_survives_a_corrupt_base_tree_and_a_non_utf8_script() {

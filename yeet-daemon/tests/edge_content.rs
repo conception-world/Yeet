@@ -144,7 +144,6 @@ async fn crlf_and_bom_survive_a_studio_edit() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: mixed line endings rewritten to CRLF"]
 async fn mixed_line_endings_are_not_rewritten_on_untouched_lines() -> Result<()> {
     let ws = Workspace::new(&[("src/Mixed.luau", b"local a = 1\r\nlocal b = 2\nreturn a + b\r\n")])?;
     let daemon = ws.start()?;

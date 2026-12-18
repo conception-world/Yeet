@@ -36,7 +36,7 @@ use yeet_daemon::registry;
 use yeet_daemon::sourcemap;
 use yeet_daemon::state::{
     FileMeta, FsRemovedPending, PendingApply, ProjectState, SharedState, encode_for_disk,
-    is_meta_file, normalize_from_disk, resolve_inside, sha256_hex,
+    encode_preserving_line_endings, is_meta_file, normalize_from_disk, resolve_inside, sha256_hex,
 };
 use yeet_daemon::syncback::{self, SyncbackOptions, SyncbackSession, SyncbackSessions};
 use yeet_daemon::tree::{self, TreeEntry};
@@ -1679,7 +1679,10 @@ async fn write_to_fs(
     let abs = resolve_inside(&guard.root, &fs_rel)
         .with_context(|| format!("refusing to write unsafe path {path}"))?;
     let meta = guard.meta_for(path);
-    let encoded = encode_for_disk(&content, meta);
+    let encoded = match std::fs::read_to_string(&abs) {
+        Ok(previous) => encode_preserving_line_endings(&previous, &content, meta),
+        Err(_) => encode_for_disk(&content, meta),
+    };
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("mkdir -p {}", parent.display()))?;
