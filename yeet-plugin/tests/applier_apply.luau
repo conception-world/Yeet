@@ -178,6 +178,47 @@ do
 	discoverScripts = {}
 end
 
+do
+	local applier = newApplier()
+	local mismatches = 0
+	local accepted: { string } = {}
+	applier:setProjectRootMismatchHook(function()
+		mismatches += 1
+	end)
+	applier:setProjectRootAcceptedHook(function(root: string)
+		table.insert(accepted, root)
+	end)
+	applier:setExpectedProjectRoot("D:\\Games\\Alpha")
+	applier:dispatch({ type = "project_opened", daemon_version = "0.6.2", project_root = "d:/games/alpha/", project = { name = "P", tree = {} }, initial_files = {} })
+	check("same project root in another spelling is accepted", mismatches == 0 and accepted[1] == "d:/games/alpha/")
+	applier:dispatch({ type = "file_created", path = "src/Ok.luau", kind = "module_script", content = "o", sha256 = "sha:o" })
+
+	local other = newApplier()
+	local otherMismatch = 0
+	local otherBootstrapped = true
+	other:setProjectRootMismatchHook(function()
+		otherMismatch += 1
+	end)
+	other:setApplyHooks(function()
+		otherBootstrapped = true
+	end, function()
+		otherBootstrapped = false
+	end)
+	other:setExpectedProjectRoot("D:/Games/Alpha")
+	other:dispatch({ type = "project_opened", daemon_version = "0.6.2", project_root = "D:/Games/Beta", project = { name = "P", tree = {} }, initial_files = {} })
+	other:dispatch({ type = "file_created", path = "src/X.luau", kind = "module_script", content = "x", sha256 = "sha:x" })
+	check("a different project root is refused before any change", otherMismatch == 1 and otherBootstrapped == false)
+
+	local fresh = newApplier()
+	local freshMismatch = 0
+	fresh:setProjectRootMismatchHook(function()
+		freshMismatch += 1
+	end)
+	fresh:setExpectedProjectRoot(nil)
+	fresh:dispatch({ type = "project_opened", daemon_version = "0.6.2", project_root = "D:/Games/Beta", project = { name = "P", tree = {} }, initial_files = {} })
+	check("no bound root accepts the first project", freshMismatch == 0)
+end
+
 if failures > 0 then
 	error(`{failures} check(s) failed`)
 end

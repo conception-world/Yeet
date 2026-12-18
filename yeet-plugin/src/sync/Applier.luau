@@ -251,6 +251,7 @@ type self = {
 	-- cached one; the Widget tears the connection down. Optional: absent in
 	-- minimal/test wirings, where the loud log line is the only signal.
 	onProjectRootMismatch: ((expected: string, got: string) -> ())?,
+	onProjectRootAccepted: ((root: string) -> ())?,
 	-- Fired with `ProjectOpened.daemon_id` — the daemon's stable per-project
 	-- identifier. The Widget keys this project's stored auth token on it, so a
 	-- plugin that connected through a manual Daemon URL (never having run a
@@ -317,6 +318,7 @@ function Applier.new(log: Log): Applier
 		onBootstrapSnapshot = nil :: BootstrapSnapshotHook?,
 		projectRoot = nil :: string?,
 		onProjectRootMismatch = nil :: ((expected: string, got: string) -> ())?,
+		onProjectRootAccepted = nil :: ((root: string) -> ())?,
 		onDaemonId = nil :: ((daemonId: string) -> ())?,
 		pendingEditProbe = nil :: ((path: string) -> (string?, string?))?,
 		liveConnections = {} :: { RBXScriptConnection },
@@ -339,6 +341,21 @@ function Applier.setProjectRootMismatchHook(
 	hook: ((expected: string, got: string) -> ())?
 )
 	self.onProjectRootMismatch = hook
+end
+
+function Applier.setProjectRootAcceptedHook(self: Applier, hook: ((root: string) -> ())?)
+	self.onProjectRootAccepted = hook
+end
+
+function Applier.setExpectedProjectRoot(self: Applier, root: string?)
+	self.projectRoot = if root == "" then nil else root
+end
+
+function Applier.sameProjectRoot(a: string, b: string): boolean
+	local function normalize(root: string): string
+		return (root:gsub("\\", "/"):gsub("/+$", ""):lower())
+	end
+	return normalize(a) == normalize(b)
 end
 
 function Applier.setDaemonIdHook(self: Applier, hook: ((daemonId: string) -> ())?)
@@ -767,7 +784,8 @@ local function applyProjectOpened(self: Applier, msg: any)
 	-- corruption. Cache project_root on the first ProjectOpened; on a later one
 	-- that differs, refuse to materialize and signal the Widget to disconnect.
 	-- The cache lives on the Applier (one per Reconnect session), so it spans
-	-- resume/re-bootstrap but resets on a fresh user-initiated connect.
+	-- resume/re-bootstrap. The Widget seeds it with the root this place last
+	-- synced with, unless the user picked a project in the list for this connect.
 	-- The daemon's stable per-project id. Surfaced before the root guard below
 	-- so the Widget can key this project's auth token even on a connection that
 	-- is about to be refused for a root mismatch — the token belongs to the
@@ -782,13 +800,17 @@ local function applyProjectOpened(self: Applier, msg: any)
 	local incomingRoot = msg.project_root
 	if typeof(incomingRoot) == "string" and incomingRoot ~= "" then
 		local cachedRoot = self.projectRoot
-		if cachedRoot == nil then
+		if cachedRoot == nil or Applier.sameProjectRoot(cachedRoot, incomingRoot) then
 			self.projectRoot = incomingRoot
-		elseif cachedRoot ~= incomingRoot then
+			local acceptedHook = self.onProjectRootAccepted
+			if acceptedHook ~= nil then
+				acceptedHook(incomingRoot)
+			end
+		else
 			self.log(
-				`!! project_root changed ({cachedRoot} -> {incomingRoot}); `
-					.. `refusing to materialize a different project into this place. `
-					.. `Disconnect and reconnect to the correct daemon.`
+				`!! this place syncs with {cachedRoot}, but the daemon serves {incomingRoot}. `
+					.. `Nothing was changed. To switch this place to that project, `
+					.. `pick it in the project list and connect.`
 			)
 			local hook = self.onProjectRootMismatch
 			if hook ~= nil then

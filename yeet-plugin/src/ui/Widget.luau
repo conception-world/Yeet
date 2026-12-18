@@ -159,6 +159,8 @@ type ApplierHandle = {
     self: ApplierHandle,
     hook: ((expected: string, got: string) -> ())?
   ) -> (),
+  setProjectRootAcceptedHook: (self: ApplierHandle, hook: ((root: string) -> ())?) -> (),
+  setExpectedProjectRoot: (self: ApplierHandle, root: string?) -> (),
   setPendingEditProbe: (
     self: ApplierHandle,
     probe: ((path: string) -> (string?, string?))?
@@ -295,6 +297,14 @@ end
 
 local function lastPortKey(): string
 	return (string.gsub(lastDaemonKey(), "^yeet_lastDaemon_", "yeet_lastDaemonPort_"))
+end
+
+local function projectRootKey(): string?
+	local key = lastDaemonKey()
+	if key == "yeet_lastDaemon_unsaved" then
+		return nil
+	end
+	return (string.gsub(key, "^yeet_lastDaemon_", "yeet_projectRoot_"))
 end
 
 local function portOf(url: string): number?
@@ -699,6 +709,7 @@ type self = {
   scanGeneration: number,
   didInitialScan: boolean,
   previewWaitGen: number,
+  explicitPick: boolean,
 }
 
 export type Widget = typeof(setmetatable({} :: self, Widget))
@@ -764,6 +775,7 @@ function Widget.new(plugin: Plugin, initialSettings: WidgetSettings?): Widget
     -- once, rather than on every Settings save.
     didInitialScan = false,
     previewWaitGen = 0,
+    explicitPick = false,
     applier = nil :: ApplierHandle?,
     sourceWatcher = nil :: SourceWatcherHandle?,
     resolver = resolver :: ConflictResolverHandle,
@@ -1115,6 +1127,7 @@ function Widget._onSelectDaemon(self: Widget, daemonId: string)
     return
   end
   self.selectedDaemonId = daemonId
+  self.explicitPick = true
   local failure = Settings.writeWrapped(self.plugin, lastDaemonKey(), daemonId)
   if failure ~= nil then
     self:_appendLog(`!! could not remember this project: {failure}`)
@@ -1135,6 +1148,7 @@ function Widget._onSelectManual(self: Widget)
     return
   end
   self.selectedDaemonId = nil
+  self.explicitPick = true
   local failure = Settings.clearWrapped(self.plugin, lastDaemonKey())
   if failure ~= nil then
     self:_appendLog(`!! could not clear the remembered project: {failure}`)
@@ -1301,6 +1315,32 @@ function Widget._onConnectPressed(self: Widget)
   end
   local applier: ApplierHandle = Applier.new(logger) :: any
   self.applier = applier
+  local rootKey = projectRootKey()
+  local boundRoot: string? = nil
+  if rootKey ~= nil then
+    local saved = Settings.readWrapped(self.plugin, rootKey)
+    if typeof(saved) == "string" and saved ~= "" then
+      boundRoot = saved
+    end
+  end
+  if self.explicitPick then
+    self.explicitPick = false
+  else
+    applier:setExpectedProjectRoot(boundRoot)
+  end
+  applier:setProjectRootAcceptedHook(function(root: string)
+    if rootKey == nil or root == boundRoot then
+      return
+    end
+    if boundRoot ~= nil then
+      self:_appendLog(`this place now syncs with {root} (was {boundRoot})`)
+    end
+    boundRoot = root
+    local failure = Settings.writeWrapped(self.plugin, rootKey, root)
+    if failure ~= nil then
+      self:_appendLog(`!! could not remember this place's project: {failure}`)
+    end
+  end)
   local sourceWatcher = SourceWatcher.new({
     log = logger,
     hash = function(content)
@@ -1570,10 +1610,8 @@ function Widget._onConnectPressed(self: Widget)
     end
     confirmDaemon(daemonId)
   end)
-  applier:setProjectRootMismatchHook(function(expected: string, got: string)
-    self:_appendLog(
-      `!! daemon switched project_root ({expected} -> {got}); disconnecting to avoid cross-project corruption`
-    )
+  applier:setProjectRootMismatchHook(function(_expected: string, got: string)
+    self:_appendLog(`!! disconnected: the daemon serves a different project than this place ({got})`)
     -- Defer the teardown: we're inside applier:dispatch, itself inside the
     -- socket MessageReceived handler; tearing the connection down mid-stack
     -- would disconnect the very signal we are running in.
