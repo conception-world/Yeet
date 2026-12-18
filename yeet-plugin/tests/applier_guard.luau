@@ -218,6 +218,44 @@ do
 	check("the kept content is reported at the new path", diverged[1] ~= nil and diverged[1].path == "src/H2.luau")
 end
 
+do
+	local applier, root = newApplier()
+	create(applier, "src/Feature/Deep/A.luau", "a")
+	local feature = root:FindFirstChild("Feature")
+	applier:dispatch({ type = "file_deleted", path = "src/Feature/Deep/A.luau" })
+	check("a daemon delete removes the empty folders the plugin made", feature ~= nil and feature.Parent == nil)
+	check("the mount root stays", root.Parent ~= nil)
+
+	create(applier, "src/Keep/A.luau", "a")
+	create(applier, "src/Keep/B.luau", "b")
+	applier:dispatch({ type = "file_deleted", path = "src/Keep/A.luau" })
+	check("a folder that still has a child stays", root:FindFirstChild("Keep") ~= nil)
+
+	local mine = newInstance("Folder", "Mine")
+	mine.Parent = root
+	create(applier, "src/Mine/X.luau", "x")
+	applier:dispatch({ type = "file_deleted", path = "src/Mine/X.luau" })
+	check("a folder the plugin did not make stays", mine.Parent == root)
+
+	create(applier, "src/Lib/X.luau", "x")
+	local lib = root:FindFirstChild("Lib")
+	applier.mappings["src/Lib"] = lib
+	applier:dispatch({ type = "file_deleted", path = "src/Lib/X.luau" })
+	check("a folder that is a project mount stays", lib ~= nil and lib.Parent == root)
+
+	create(applier, "src/Old/R.luau", "r")
+	local old = root:FindFirstChild("Old")
+	applier:dispatch({
+		type = "file_renamed",
+		old_path = "src/Old/R.luau",
+		new_path = "src/New/R.luau",
+		kind = "module_script",
+		content = "r",
+		sha256 = Sha256.hex("r"),
+	})
+	check("a daemon rename removes the folder it emptied", old ~= nil and old.Parent == nil and root:FindFirstChild("New") ~= nil)
+end
+
 if failures > 0 then
 	error(`{failures} check(s) failed`)
 end

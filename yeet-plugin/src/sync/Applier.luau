@@ -1135,6 +1135,25 @@ local function applyFileChanged(self: Applier, msg: any)
 	end
 end
 
+local function pruneEmptyFolders(self: Applier, from: Instance?)
+	local mounts: { [Instance]: true } = {}
+	for _, mount in self.mappings do
+		mounts[mount] = true
+	end
+	local cursor = from
+	while
+		cursor ~= nil
+		and TreeBuilder.createdFolders[cursor]
+		and not mounts[cursor]
+		and cursor.ClassName == "Folder"
+		and #cursor:GetChildren() == 0
+	do
+		local parent = cursor.Parent
+		cursor:Destroy()
+		cursor = parent
+	end
+end
+
 local function applyFileDeleted(self: Applier, msg: any)
 	if not self.bootstrapped then
 		notifyApplyFailed(self, msg.path, NOT_READY_REASON)
@@ -1159,7 +1178,9 @@ local function applyFileDeleted(self: Applier, msg: any)
 	end
 	forgetEcho(self, msg.path)
 	local ok, err = withRecording("YeetFileDeleted", function()
+		local parent = inst.Parent
 		inst:Destroy()
+		pruneEmptyFolders(self, parent)
 		self.fileToInstance[msg.path] = nil
 		self.instanceToPath[inst] = nil
 		self.syncedSha[msg.path] = nil
@@ -1228,6 +1249,7 @@ local function resolveRenameContainer(self: Applier, path: string): Instance?
 			local fresh = Instance.new("Folder")
 			fresh.Name = childName
 			fresh.Parent = container
+			TreeBuilder.createdFolders[fresh] = true
 			container = fresh
 		end
 	end
@@ -1286,6 +1308,7 @@ local function applyFileRenamed(self: Applier, msg: any)
 	local newName = TreeBuilder.basenameFor(newPath)
 	local oldDir = dirPortion(oldPath)
 	local newDir = dirPortion(newPath)
+	local oldParent = inst.Parent
 	local ok, err = withRecording("YeetFileRenamed", function()
 		if newName ~= "" and (inst :: any).Name ~= newName then
 			(inst :: any).Name = newName
@@ -1308,6 +1331,7 @@ local function applyFileRenamed(self: Applier, msg: any)
 				self.log(`rename: {newPath} container is the moved instance; parent left unchanged`)
 			elseif inst.Parent ~= target then
 				(inst :: any).Parent = target
+				pruneEmptyFolders(self, oldParent)
 			end
 		end
 		local currentSource = (inst :: LuaSourceContainer).Source
