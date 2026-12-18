@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub const MAX_AGE: Duration = Duration::from_hours(7 * 24);
 
 fn stamp_at(since_epoch: Duration) -> String {
     crate::audit::rfc3339_at(since_epoch).replace(':', "-")

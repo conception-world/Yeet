@@ -1902,33 +1902,11 @@ async fn write_to_fs(
         .with_context(|| format!("refusing to write unsafe path {path}"))?;
     let meta = guard.meta_for(path);
     let sha = sha256_hex(content.as_bytes());
-    let previous = match std::fs::read_to_string(&abs) {
-        Ok(raw) => Some(raw),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(e).with_context(|| format!("read {} before overwriting it", abs.display()));
-        }
-    };
     // AVISO: keep this re-check right before the write; tree_fs lags the watcher and skipping it overwrites unseen disk edits.
-    if let Some(raw) = &previous {
-        let (disk_content, disk_meta) = normalize_from_disk(raw);
-        let disk_sha = sha256_hex(disk_content.as_bytes());
-        let known = guard.tree_fs.get(path).map(|e| e.sha256.as_str());
-        if known != Some(disk_sha.as_str()) && disk_sha != sha {
-            warn!(path = %path, "disk changed before the watcher reported it; merging instead of overwriting");
-            guard.tree_fs.insert(
-                path.to_owned(),
-                TreeEntry {
-                    kind,
-                    content: disk_content,
-                    sha256: disk_sha,
-                },
-            );
-            guard.meta.insert(path.to_owned(), disk_meta);
-            drop(guard);
-            return Box::pin(reconcile_path(state, path, bcast_tx)).await;
-        }
-    }
+    let DiskNow::Known(previous) = read_unless_changed_unseen(&mut guard, path, &abs, Some(&sha), Some(kind))? else {
+        drop(guard);
+        return Box::pin(reconcile_path(state, path, bcast_tx)).await;
+    };
     let encoded = match &previous {
         Some(raw) => encode_preserving_line_endings(raw, &content, meta),
         None => encode_for_disk(&content, meta),
@@ -2058,38 +2036,11 @@ async fn delete_from_fs(
     let fs_rel = guard.fs_rel_for(path);
     let abs = resolve_inside(&guard.root, &fs_rel)
         .with_context(|| format!("refusing to delete unsafe path {path}"))?;
-    let previous = match std::fs::read_to_string(&abs) {
-        Ok(raw) => Some(raw),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(e).with_context(|| format!("read {} before deleting it", abs.display()));
-        }
-    };
     // AVISO: keep this re-check right before the delete; tree_fs lags the watcher and skipping it deletes unseen disk edits.
-    if let Some(raw) = &previous {
-        let (disk_content, disk_meta) = normalize_from_disk(raw);
-        let disk_sha = sha256_hex(disk_content.as_bytes());
-        let known = guard.tree_fs.get(path);
-        if known.map(|e| e.sha256.as_str()) != Some(disk_sha.as_str()) {
-            warn!(path = %path, "disk changed before the watcher reported it; merging instead of deleting");
-            let kind = known
-                .or_else(|| guard.tree_base.get(path))
-                .map(|e| e.kind)
-                .or_else(|| path.rsplit('/').next().and_then(classify).map(|(_, k)| k))
-                .unwrap_or(ScriptKind::ModuleScript);
-            guard.tree_fs.insert(
-                path.to_owned(),
-                TreeEntry {
-                    kind,
-                    content: disk_content,
-                    sha256: disk_sha,
-                },
-            );
-            guard.meta.insert(path.to_owned(), disk_meta);
-            drop(guard);
-            return Box::pin(reconcile_path(state, path, bcast_tx)).await;
-        }
-    }
+    let DiskNow::Known(previous) = read_unless_changed_unseen(&mut guard, path, &abs, None, None)? else {
+        drop(guard);
+        return Box::pin(reconcile_path(state, path, bcast_tx)).await;
+    };
     let backup = match &previous {
         Some(raw) => match yeet_daemon::backup::save(&guard.root, &fs_rel, raw.as_bytes()) {
             Ok(rel) => Some(rel),
@@ -2176,6 +2127,46 @@ async fn delete_from_fs(
         .await;
     }
     Ok(())
+}
+
+enum DiskNow {
+    Known(Option<String>),
+    ChangedUnseen,
+}
+
+fn read_unless_changed_unseen(
+    guard: &mut ProjectState,
+    path: &str,
+    abs: &Path,
+    writing_sha: Option<&str>,
+    kind: Option<ScriptKind>,
+) -> Result<DiskNow> {
+    let raw = match std::fs::read_to_string(abs) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DiskNow::Known(None)),
+        Err(e) => return Err(e).with_context(|| format!("read {} before changing it", abs.display())),
+    };
+    let (disk_content, disk_meta) = normalize_from_disk(&raw);
+    let disk_sha = sha256_hex(disk_content.as_bytes());
+    let known = guard.tree_fs.get(path);
+    if known.map(|e| e.sha256.as_str()) == Some(disk_sha.as_str()) || writing_sha == Some(disk_sha.as_str()) {
+        return Ok(DiskNow::Known(Some(raw)));
+    }
+    warn!(path = %path, "disk changed before the watcher reported it; merging instead of overwriting or deleting");
+    let kind = kind
+        .or_else(|| known.or_else(|| guard.tree_base.get(path)).map(|e| e.kind))
+        .or_else(|| path.rsplit('/').next().and_then(classify).map(|(_, k)| k))
+        .unwrap_or(ScriptKind::ModuleScript);
+    guard.tree_fs.insert(
+        path.to_owned(),
+        TreeEntry {
+            kind,
+            content: disk_content,
+            sha256: disk_sha,
+        },
+    );
+    guard.meta.insert(path.to_owned(), disk_meta);
+    Ok(DiskNow::ChangedUnseen)
 }
 
 async fn backup_failed(
