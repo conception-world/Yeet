@@ -1912,8 +1912,8 @@ async fn write_to_fs(
         None => encode_for_disk(&content, meta),
     };
     let backup = match previous.as_deref().filter(|raw| *raw != encoded) {
-        Some(raw) => match yeet_daemon::backup::save(&guard.root, &fs_rel, raw.as_bytes()) {
-            Ok(rel) => Some(rel),
+        Some(raw) => match backup_unless_base(&guard, path, &fs_rel, raw.as_bytes()) {
+            Ok(rel) => rel,
             Err(e) => {
                 drop(guard);
                 return backup_failed(state, path, &e, bcast_tx).await;
@@ -2167,6 +2167,16 @@ fn read_unless_changed_unseen(
     );
     guard.meta.insert(path.to_owned(), disk_meta);
     Ok(DiskNow::ChangedUnseen)
+}
+
+fn backup_unless_base(guard: &ProjectState, path: &str, fs_rel: &str, bytes: &[u8]) -> Result<Option<String>> {
+    if let Ok(raw) = std::str::from_utf8(bytes) {
+        let sha = sha256_hex(normalize_from_disk(raw).0.as_bytes());
+        if guard.tree_base.get(path).is_some_and(|b| b.sha256 == sha) {
+            return Ok(None);
+        }
+    }
+    yeet_daemon::backup::save(&guard.root, fs_rel, bytes).map(Some)
 }
 
 async fn backup_failed(
@@ -3785,6 +3795,19 @@ async fn handle_studio_renamed(
     // human-readable strings; we surface them to the plugin so the user
     // sees the real failure (OneDrive lock, antivirus, missing source,
     // demote refused — whatever it is) instead of a silent no-op.
+    let same_file = old_abs.to_string_lossy().to_lowercase() == new_abs.to_string_lossy().to_lowercase();
+    let replaced = match std::fs::read(&new_abs) {
+        Ok(bytes) if !same_file => {
+            match backup_unless_base(&guard, &new_path, &guard.fs_rel_for(&new_path), &bytes) {
+                Ok(rel) => rel,
+                Err(e) => {
+                    drop(guard);
+                    return backup_failed(state, &new_path, &e, bcast_tx).await;
+                }
+            }
+        }
+        _ => None,
+    };
     if let Err(reason) =
         perform_rename_io(case, &old_abs, &new_abs, new_meta, &content, &old_path, &new_path)
     {
@@ -3897,7 +3920,7 @@ async fn handle_studio_renamed(
             sha_before: Some(&old_path),
             sha_after: Some(&actual_sha),
             session_id: &session_id,
-            note: None,
+            note: replaced.as_deref(),
         },
     );
 

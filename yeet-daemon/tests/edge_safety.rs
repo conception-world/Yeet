@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
-use common::edge::{Workspace, eventually};
-use serde_json::Value;
+use common::edge::{Workspace, eventually, sha};
+use serde_json::{Value, json};
 
 fn backups_of(ws: &Workspace, rel: &str) -> Vec<(PathBuf, String)> {
     let root = ws.abs(".yeet/backup");
@@ -50,7 +50,34 @@ async fn studio_delete_keeps_a_copy_of_the_file_under_yeet_backup() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn studio_edit_keeps_a_copy_of_the_disk_bytes_it_overwrites() -> Result<()> {
+async fn resolving_a_conflict_keeps_a_copy_of_the_unsynced_disk_side_it_overwrites() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "base\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.ack = false;
+    ws.write("src/A.luau", b"disk one\r\n");
+    plugin.wait_path("file_changed", "src/A.luau", Duration::from_secs(3)).await?;
+    plugin
+        .send(json!({"type": "file_changed", "path": "src/A.luau", "content": "studio one\n", "sha256": sha("studio one\n"), "bootstrap_diverge": true}))
+        .await?;
+    plugin.wait_type("conflict_detected", Duration::from_secs(3)).await?;
+    let merged = "merged by user\n";
+    plugin.send(json!({"type": "conflict_resolved_manual", "path": "src/A.luau", "content": merged, "sha256": sha(merged)})).await?;
+    let landed = eventually(Duration::from_secs(3), || {
+        ws.read("src/A.luau").is_some_and(|t| t.contains("merged by user"))
+    })
+    .await;
+    assert!(landed.is_some(), "resolution never reached disk");
+    let copies = backups_of(&ws, "src/A.luau");
+    assert_eq!(copies.len(), 1, "expected one backup of the overwritten disk side, found {copies:?}");
+    assert_eq!(copies[0].1, "disk one\r\n", "backup must hold the exact old bytes");
+    let audit = audit_lines(&ws, "\"fs_write\"");
+    assert!(audit.iter().any(|l| l.contains(".yeet/backup/")), "audit entry does not name the backup: {audit:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_studio_edit_over_an_in_sync_file_makes_no_backup() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 'disk'\r\n")])?;
     let daemon = ws.start()?;
     let mut plugin = daemon.plugin().await?;
@@ -60,11 +87,23 @@ async fn studio_edit_keeps_a_copy_of_the_disk_bytes_it_overwrites() -> Result<()
     })
     .await;
     assert!(landed.is_some(), "Studio edit never reached disk");
-    let copies = backups_of(&ws, "src/A.luau");
-    assert_eq!(copies.len(), 1, "expected one backup of the overwritten bytes, found {copies:?}");
-    assert_eq!(copies[0].1, "return 'disk'\r\n", "backup must hold the exact old bytes");
-    let audit = audit_lines(&ws, "\"fs_write\"");
-    assert!(audit.iter().any(|l| l.contains(".yeet/backup/")), "audit entry does not name the backup: {audit:?}");
+    plugin.pump(Duration::from_millis(300), Duration::from_millis(600)).await;
+    assert!(!ws.abs(".yeet/backup").exists(), "a Studio edit over an in-sync file must not back anything up");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn studio_rename_onto_an_existing_disk_file_keeps_a_copy_of_it() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'a'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.ack = false;
+    ws.write("src/B.luau", b"return 'precious b'\n");
+    plugin.rename("src/A.luau", "src/B.luau", "return 'a'\n").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_millis(1200)).await;
+    let copies = backups_of(&ws, "src/B.luau");
+    assert_eq!(copies.len(), 1, "the replaced file was not backed up; disk B = {:?}, found {copies:?}", ws.read("src/B.luau"));
+    assert_eq!(copies[0].1, "return 'precious b'\n");
     Ok(())
 }
 
