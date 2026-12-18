@@ -182,7 +182,7 @@ local function SettingsView(props: ViewProps)
 			}),
 			teamCreateOnlyMine = Roact.createElement(ToggleRow, {
 				label = "Team Create: sync only my edits",
-				description = "In Team Create, write only your own Studio edits to disk. Collaborators' edits stay in Studio and are logged. Changes from disk, like a git pull, still update Studio.",
+				description = "In Team Create, while someone else is in the place, write only your own script edits to disk. A collaborator's edit stays in Studio and is logged; if that script also changes on disk, you get a conflict instead of an overwrite. Creates, renames and deletes always sync.",
 				value = s.teamCreateOnlyMyEdits,
 				layoutOrder = 5,
 				onToggle = function(v) props.onChange("teamCreateOnlyMyEdits", v) end,

@@ -240,10 +240,6 @@ function SourceWatcher.track(self: SourceWatcher, path: string, instance: Instan
 		if current ~= entry then
 			return
 		end
-		if fromCollaborator(self, instance, entry.path, "deleted") then
-			self:untrack(entry.path)
-			return
-		end
 		-- Forward the deletion before untracking so the handler still sees
 		-- consistent state.
 		self.log(`-> file_deleted {entry.path}`)
@@ -254,10 +250,6 @@ function SourceWatcher.track(self: SourceWatcher, path: string, instance: Instan
 	entry.nameConnection = instance:GetPropertyChangedSignal("Name"):Connect(function()
 		local current = self.byInstance[instance]
 		if current ~= entry then
-			return
-		end
-		if fromCollaborator(self, instance, entry.path, "renamed") then
-			self:untrack(entry.path)
 			return
 		end
 		self.log(`[debug] Name changed: tracked={entry.path} now={instance.Name}`)
@@ -275,10 +267,6 @@ function SourceWatcher.track(self: SourceWatcher, path: string, instance: Instan
 	entry.ancestryConnection = instance.AncestryChanged:Connect(function(_, parent)
 		local current = self.byInstance[instance]
 		if current ~= entry then
-			return
-		end
-		if fromCollaborator(self, instance, entry.path, "moved") then
-			self:untrack(entry.path)
 			return
 		end
 		if parent == nil then
@@ -327,9 +315,6 @@ function SourceWatcher.track(self: SourceWatcher, path: string, instance: Instan
 			-- change is a no-op from the sync perspective.
 			return
 		end
-		if fromCollaborator(self, instance, livePath, "changed") then
-			return
-		end
 		-- REGRESSION(A3): capture the user's edit synchronously, before the
 		-- debounce. If a daemon FileChanged overwrites Source with disk content
 		-- inside the window, the trailing send still reports THIS captured
@@ -352,6 +337,9 @@ function SourceWatcher.track(self: SourceWatcher, path: string, instance: Instan
 			end
 			local finalPath = syncPath(self, entry)
 			if finalPath == nil then
+				return
+			end
+			if fromCollaborator(self, instance, finalPath, "changed") then
 				return
 			end
 			-- Re-check on the raw Source (A12: isEcho byte-length-rejects before

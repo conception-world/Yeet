@@ -162,7 +162,6 @@ type ApplierHandle = {
   ) -> (),
   setProjectRootAcceptedHook: (self: ApplierHandle, hook: ((root: string) -> ())?) -> (),
   setExpectedProjectRoot: (self: ApplierHandle, root: string?) -> (),
-  setLocalEditFilter: (self: ApplierHandle, filter: ((instance: Instance) -> boolean)?) -> (),
   setPendingEditProbe: (
     self: ApplierHandle,
     probe: ((path: string) -> (string?, string?))?
@@ -1368,17 +1367,21 @@ function Widget._onConnectPressed(self: Widget)
         selection = game:GetService("Selection"),
         changeHistory = game:GetService("ChangeHistoryService"),
         now = os.clock,
+        othersPresent = function(): boolean
+          return #game:GetService("Players"):GetPlayers() > 1
+        end,
       })
       self.editOrigin = origin
       isLocalEdit = function(instance: Instance): boolean
         return origin:isLocal(instance)
       end
-      self:_appendLog("Team Create: syncing only your edits; collaborators' edits stay in Studio")
+      self:_appendLog(
+        "Team Create: while others are in the place, their script edits stay in Studio; a disk change to such a script raises a conflict"
+      )
     else
       self:_appendLog("Team Create: syncing every edit, including collaborators'")
     end
   end
-  applier:setLocalEditFilter(isLocalEdit)
   local sourceWatcher = SourceWatcher.new({
     log = logger,
     isLocalEdit = isLocalEdit,
