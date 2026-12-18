@@ -5,16 +5,6 @@
 -- for "See Code" stays imperative (ScriptEditorService is a blocking API
 -- that doesn't fit a declarative render cycle), but every pixel the user
 -- sees now flows through `Roact.update` with the state below.
---
--- Bootstrap preview adds a per-row `Choice` picker (Studio / IDE / Ignore)
--- that maps each file to an explicit `BulkSyncAction` the daemon will apply.
--- The `Ignore` slot is asymmetric on purpose (spec from the user):
---   * Modified    → Skip (leave both sides different — user decides later)
---   * StudioOnly  → Skip and log a warn (losing Studio-only work needs a
---                    loud breadcrumb so it doesn't surprise us later)
---   * IdeOnly     → DeleteFromIde (file was only on disk; user said drop it)
--- The Studio / IDE buttons mean "this side wins"; disabled states hide
--- combinations that have no meaning (Studio on IdeOnly, IDE on StudioOnly).
 
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local ServerStorage = game:GetService("ServerStorage")
@@ -28,6 +18,7 @@ local Heading = require(script.Parent.components.Heading)
 local ScrollList = require(script.Parent.components.ScrollList)
 local DiffView = require(script.Parent.components.DiffView)
 local diffLines = require(script.Parent.components.diffLines)
+local BulkSyncChoices = require(script.Parent.BulkSyncChoices)
 
 export type Entry = {
   path: string,
@@ -124,64 +115,19 @@ local function directionTitle(direction: string): string
   return direction
 end
 
--- Encodes the semantic matrix described in the module header. Returning the
--- wire action directly keeps the view layer ignorant of the daemon protocol
--- beyond the strings — the Widget reads these and ships them as-is.
-local function actionFor(status: string, choice: Choice): Action
-  if status == "modified" then
-    if choice == "studio" then
-      return "keep_studio"
-    elseif choice == "ide" then
-      return "keep_ide"
-    end
-    return "skip"
-  elseif status == "studio_only" then
-    if choice == "studio" then
-      return "push_to_ide"
-    end
-    -- `ide` is disabled for StudioOnly; `ignore` falls through to Skip.
-    return "skip"
-  elseif status == "ide_only" then
-    if choice == "ide" then
-      return "pull_to_studio"
-    end
-    -- `studio` is disabled for IdeOnly; `ignore` deletes the orphan IDE file.
-    return "delete_from_ide"
-  end
-  return "skip"
-end
+local actionFor = BulkSyncChoices.actionFor
+local defaultChoice = BulkSyncChoices.defaultChoice
 
--- Which choices are applicable for a given status. The view grays out the
--- others so the user can't pick an action that has no meaning.
-local function choiceAvailable(status: string, choice: Choice): boolean
-  if choice == "ignore" then
-    return true
+local function sideLabel(entry: Entry): (string, Color3)
+  local side = BulkSyncChoices.changedSide(entry)
+  if side == "studio" then
+    return "changed in Studio", theme.colors.accentStudio
+  elseif side == "disk" then
+    return "changed on disk", theme.colors.accentIde
+  elseif side == "both" then
+    return "changed on both sides", theme.colors.accentDecline
   end
-  if status == "modified" then
-    return true
-  end
-  if status == "studio_only" and choice == "studio" then
-    return true
-  end
-  if status == "ide_only" and choice == "ide" then
-    return true
-  end
-  return false
-end
-
--- Safer default per status: "everything reasonable syncs". Users can override
--- each row or use the "Resolve all as" quick buttons. We avoid defaulting to
--- Ignore everywhere because the point of the preview is confirming a sync,
--- not silently skipping it.
-local function defaultChoice(status: string): Choice
-  if status == "modified" then
-    return "ide"
-  elseif status == "studio_only" then
-    return "studio"
-  elseif status == "ide_only" then
-    return "ide"
-  end
-  return "ignore"
+  return "pick a side", theme.colors.accentWarning
 end
 
 -- ─── Components ───────────────────────────────────────────────────────────
@@ -189,7 +135,7 @@ end
 type ChoiceButtonProps = {
   label: string,
   choice: Choice,
-  current: Choice,
+  current: Choice?,
   available: boolean,
   layoutOrder: number,
   onPick: (Choice) -> (),
@@ -221,7 +167,7 @@ end
 
 type RowProps = {
   entry: Entry,
-  choice: Choice,
+  choice: Choice?,
   layoutOrder: number,
   onSeeCode: () -> (),
   onLineByLine: () -> (),
@@ -230,6 +176,7 @@ type RowProps = {
 
 local function EntryRow(props: RowProps)
   local status = props.entry.status
+  local sideText, sideColor = sideLabel(props.entry)
   return Roact.createElement(Card, {
     layoutOrder = props.layoutOrder,
     color = theme.colors.surface,
@@ -278,6 +225,12 @@ local function EntryRow(props: RowProps)
           backgroundColor = theme.colors.background,
           layoutOrder = 2,
         }),
+        side = Roact.createElement(Badge, {
+          text = sideText,
+          color = sideColor,
+          backgroundColor = theme.colors.background,
+          layoutOrder = 3,
+        }),
       }),
       actions = Roact.createElement("Frame", {
         Size = UDim2.new(1, 0, 0, 28),
@@ -294,7 +247,7 @@ local function EntryRow(props: RowProps)
           label = "Studio",
           choice = "studio",
           current = props.choice,
-          available = choiceAvailable(status, "studio"),
+          available = true,
           layoutOrder = 1,
           onPick = props.onChoose,
         }),
@@ -302,7 +255,7 @@ local function EntryRow(props: RowProps)
           label = "IDE",
           choice = "ide",
           current = props.choice,
-          available = choiceAvailable(status, "ide"),
+          available = true,
           layoutOrder = 2,
           onPick = props.onChoose,
         }),
@@ -310,7 +263,7 @@ local function EntryRow(props: RowProps)
           label = "Ignore",
           choice = "ignore",
           current = props.choice,
-          available = choiceAvailable(status, "ignore"),
+          available = true,
           layoutOrder = 3,
           onPick = props.onChoose,
         }),
@@ -403,6 +356,21 @@ local function PreviewView(props: ViewProps)
   end
 
   local isEmpty = #props.entries == 0
+  local undecided = 0
+  local deletions = 0
+  for _, entry in props.entries do
+    local choice = props.choices[entry.path]
+    if choice == nil then
+      undecided += 1
+    elseif BulkSyncChoices.isDestructive(actionFor(entry.status, choice :: Choice)) then
+      deletions += 1
+    end
+  end
+  local applyText = if isEmpty
+    then "Close"
+    elseif undecided > 0 then `Pick a side for {undecided} file(s)`
+    elseif deletions > 0 then `Apply sync ({deletions} deletion(s))`
+    else "Apply sync"
   local direction = props.direction or "from_studio"
   -- Slice the entries to the progressive cap. The full list still
   -- drives buttons like "Apply (N)" via #props.entries; we just don't
@@ -414,7 +382,7 @@ local function PreviewView(props: ViewProps)
   local rows: { [string]: any } = {}
   for index = 1, visibleCap do
     local entry = props.entries[index]
-    local choice = props.choices[entry.path] or defaultChoice(entry.status)
+    local choice = props.choices[entry.path]
     rows["row_" .. index] = Roact.createElement(EntryRow, {
       entry = entry,
       choice = choice,
@@ -656,8 +624,9 @@ local function PreviewView(props: ViewProps)
           layoutOrder = 1,
         }),
         apply = Roact.createElement(Button, {
-          text = if isEmpty then "Close" else "Apply Sync",
-          variant = if isEmpty then "ghost" else "accept",
+          text = applyText,
+          variant = if isEmpty then "ghost" elseif deletions > 0 then "danger" else "accept",
+          disabled = undecided > 0,
           onClick = props.onApply,
           layoutOrder = 2,
         }),
@@ -831,9 +800,6 @@ end
 -- off the entry's status. Using the entries list as the source of truth for
 -- status means we never have to re-sync `choices` when the daemon sends a
 -- new preview list.
-local function choiceFor(self: BulkSyncPreview, entry: Entry): Choice
-  return self.choices[entry.path] or defaultChoice(entry.status)
-end
 
 local function pickChoice(self: BulkSyncPreview, path: string, choice: Choice)
   self.choices[path] = choice
@@ -842,15 +808,7 @@ end
 
 local function pickAll(self: BulkSyncPreview, choice: Choice)
   for _, entry in self.entries do
-    -- Don't set choices that are unavailable for the row's status —
-    -- that would leave the button group with no selected variant.
-    if choiceAvailable(entry.status, choice) then
-      self.choices[entry.path] = choice
-    else
-      -- Fall back to the safe default so the row still has a valid
-      -- selection after "Resolve all" (avoids an all-grey state).
-      self.choices[entry.path] = defaultChoice(entry.status)
-    end
+    self.choices[entry.path] = choice
   end
   self:_rerender()
 end
@@ -859,15 +817,18 @@ end
 -- for any Studio-only row marked Ignore. The warn goes to the Widget log
 -- (piped to Studio output via `print` in tests) because losing Studio
 -- work should be loud enough to catch in daily use.
-local function collectResolutions(self: BulkSyncPreview): { Resolution }
+local function collectResolutions(self: BulkSyncPreview): { Resolution }?
   local out: { Resolution } = {}
   for _, entry in self.entries do
-    local choice = choiceFor(self, entry)
+    local choice = self.choices[entry.path]
+    if choice == nil then
+      return nil
+    end
     if entry.status == "studio_only" and choice == "ignore" then
       warn(`[yeet] bootstrap: ignoring studio-only file '{entry.path}' — it will not be mirrored to IDE`)
     end
-    local action = actionFor(entry.status, choice)
-    table.insert(out, { path = entry.path, action = action })
+    local resolution: Resolution = { path = entry.path, action = actionFor(entry.status, choice :: Choice) }
+    table.insert(out, resolution)
   end
   return out
 end
@@ -1000,6 +961,9 @@ function BulkSyncPreview._renderTree(self: BulkSyncPreview)
         return
       end
       local resolutions = collectResolutions(self)
+      if resolutions == nil then
+        return
+      end
       self.handlers = nil
       self.visible = false
       self.pendingMigrate = nil
@@ -1088,7 +1052,10 @@ function BulkSyncPreview.open(
   -- well-formed even if the user clicks Apply without touching a row.
   local seeded: { [string]: Choice } = {}
   for _, entry in entries do
-    seeded[entry.path] = defaultChoice(entry.status)
+    local choice: Choice? = defaultChoice(entry)
+    if choice ~= nil then
+      seeded[entry.path] = choice :: Choice
+    end
   end
   self.choices = seeded
   self.visible = true

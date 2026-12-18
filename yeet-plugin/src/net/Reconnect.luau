@@ -59,6 +59,7 @@ export type Handle = {
 	send: (self: Handle, payload: Payload) -> boolean,
 	close: (self: Handle) -> (),
 	getSessionId: (self: Handle) -> string?,
+	pendingCount: (self: Handle) -> number,
 }
 
 local BASE_BACKOFF_SEC = 1
@@ -72,6 +73,17 @@ local MAX_BACKOFF_SEC = 30
 -- minutes until the kernel keepalive fires.
 local HEARTBEAT_SEC = 30
 local HEARTBEAT_TIMEOUT_SEC = 90
+local OPEN_TIMEOUT_SEC = 5
+local HELLO_TIMEOUT_SEC = 10
+local OUTGOING_BUFFER_CAP = 4096
+-- AVISO: keep below RATE_LIMIT_CAPACITY / RATE_LIMIT_PER_SEC in yeet-daemon/src/main.rs; the daemon drops frames above them.
+local SEND_BURST = 1000
+local SEND_PER_SEC = 1000
+
+local function isMutation(payload: Payload): boolean
+	local kind = payload["type"]
+	return kind == "file_changed" or kind == "file_created" or kind == "file_deleted" or kind == "file_renamed"
+end
 
 local Reconnect = {}
 
@@ -80,7 +92,8 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 	-- 0 on first attempt, incremented for every retry after an unintended close.
 	local attempt = 0
 	local sessionId: string? = nil
-	local currentConn: ConnectionHandle? = nil
+	local liveConn: ConnectionHandle? = nil
+	local dialingConn: ConnectionHandle? = nil
 	-- Heartbeat state. `heartbeatGen` is bumped on every (re)connect so
 	-- old timer tasks from previous connections become silent no-ops once
 	-- their generation no longer matches. `lastPongAt` is updated on
@@ -96,75 +109,127 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 	-- is transiently down (during backoff) used to be silently dropped. We
 	-- queue the sync mutations here and flush them on the next open (resume or
 	-- fresh handshake), so the daemon reconciles the plugin→daemon direction.
-	local OUTGOING_BUFFER_CAP = 4096
-	local outgoingBuffer: { Payload } = {}
-	-- path -> index into outgoingBuffer of that path's most recent frame. Lets
+	local queue: { [number]: Payload } = {}
+	local head = 1
+	local tail = 0
+	-- path -> index into the queue of that path's most recent frame. Lets
 	-- us collapse consecutive file_changed for the same path (keep latest)
 	-- without disturbing causal order across different paths or op types: a
 	-- create/delete/rename recorded between two changes breaks the collapse.
-	local outgoingLastIdx: { [string]: number } = {}
-	local outgoingOverflowWarned = false
+	local lastIdx: { [string]: number } = {}
+	local overflowWarned = false
+	local retried: { [Payload]: boolean } = {}
+	local tokens = SEND_BURST
+	local refilledAt = os.clock()
+	local pumping = false
 
-	local function enqueueOutgoing(payload: Payload)
+	local function queueSize(): number
+		return tail - head + 1
+	end
+
+	local function enqueue(payload: Payload)
 		local kind = payload["type"]
 		local path = payload["path"]
 		if kind == "file_changed" and typeof(path) == "string" then
-			local idx = outgoingLastIdx[path]
-			if idx ~= nil then
-				local prev = outgoingBuffer[idx]
+			local idx = lastIdx[path]
+			if idx ~= nil and idx >= head then
+				local prev = queue[idx]
 				if prev ~= nil and prev["type"] == "file_changed" then
-					-- Same path, previous op also a plain change, nothing else
-					-- touched this path since → keep only the latest content.
-					outgoingBuffer[idx] = payload
+					queue[idx] = payload
 					return
 				end
 			end
 		end
-		table.insert(outgoingBuffer, payload)
-		local newIdx = #outgoingBuffer
+		tail += 1
+		queue[tail] = payload
 		if typeof(path) == "string" then
-			outgoingLastIdx[path] = newIdx
+			lastIdx[path] = tail
 		end
 		if kind == "file_renamed" then
 			local oldPath = payload["old_path"]
 			local newPath = payload["new_path"]
 			if typeof(oldPath) == "string" then
-				outgoingLastIdx[oldPath] = newIdx
+				lastIdx[oldPath] = tail
 			end
 			if typeof(newPath) == "string" then
-				outgoingLastIdx[newPath] = newIdx
+				lastIdx[newPath] = tail
 			end
 		end
-		if #outgoingBuffer > OUTGOING_BUFFER_CAP then
-			-- Bound memory across a long outage: drop the oldest frame and
-			-- clear the index map so later enqueues simply append (correctness
-			-- holds; we only lose the O(1) collapse for the overflow tail).
-			table.remove(outgoingBuffer, 1)
-			table.clear(outgoingLastIdx)
-			if not outgoingOverflowWarned then
-				outgoingOverflowWarned = true
-				handlers.onError(
-					`outgoing buffer exceeded {OUTGOING_BUFFER_CAP} frames; dropping oldest edits`
-				)
+		if queueSize() > OUTGOING_BUFFER_CAP then
+			queue[head] = nil
+			head += 1
+			if not overflowWarned then
+				overflowWarned = true
+				handlers.onError(`outgoing buffer exceeded {OUTGOING_BUFFER_CAP} frames; dropping oldest edits`)
 			end
 		end
 	end
 
-	local function flushOutgoing(conn: ConnectionHandle)
-		if #outgoingBuffer == 0 then
+	local function resetQueueIfEmpty()
+		if head > tail then
+			head = 1
+			tail = 0
+			table.clear(lastIdx)
+			overflowWarned = false
+		end
+	end
+
+	local function keepOnlyMutations()
+		local kept: { Payload } = {}
+		for i = head, tail do
+			local payload = queue[i]
+			if payload ~= nil and isMutation(payload) then
+				table.insert(kept, payload)
+			end
+		end
+		table.clear(queue)
+		table.clear(lastIdx)
+		head = 1
+		tail = 0
+		for _, payload in kept do
+			enqueue(payload)
+		end
+	end
+
+	local function refill()
+		local now = os.clock()
+		tokens = math.min(SEND_BURST, tokens + (now - refilledAt) * SEND_PER_SEC)
+		refilledAt = now
+	end
+
+	local function pump()
+		if pumping then
 			return
 		end
-		local pending = outgoingBuffer
-		outgoingBuffer = {}
-		table.clear(outgoingLastIdx)
-		outgoingOverflowWarned = false
-		for _, payload in pending do
-			conn:send(payload)
-		end
-		local notify = handlers.onOutgoingFlush
-		if notify ~= nil then
-			notify(#pending)
-		end
+		pumping = true
+		task.spawn(function()
+			while head <= tail and not userClosed do
+				local conn = liveConn
+				if conn == nil then
+					break
+				end
+				refill()
+				if tokens < 1 then
+					task.wait((1 - tokens) / SEND_PER_SEC)
+					continue
+				end
+				local payload = queue[head]
+				queue[head] = nil
+				head += 1
+				tokens -= 1
+				if not conn:send(payload) then
+					if isMutation(payload) and not retried[payload] then
+						retried[payload] = true
+						head -= 1
+						queue[head] = payload
+					end
+					break
+				end
+				retried[payload] = nil
+			end
+			resetQueueIfEmpty()
+			pumping = false
+		end)
 	end
 
 	local tryConnect: () -> ()
@@ -210,8 +275,10 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 		end
 		connGen += 1
 		heartbeatGen += 1
-		local dead = currentConn
-		currentConn = nil
+		local dead = liveConn or dialingConn
+		liveConn = nil
+		dialingConn = nil
+		keepOnlyMutations()
 		if dead ~= nil then
 			pcall(function()
 				dead:close()
@@ -230,25 +297,34 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 		local thisAttempt = attempt
 		connGen += 1
 		local myConnGen = connGen
-		-- `conn` must exist before `onOpen` can use it. Connection.connect
-		-- returns synchronously and Opened fires async, so the assignment
-		-- below races safely ahead of any callback.
-		local conn: ConnectionHandle? = Connection.connect(url, {
+		local awaitingFirstFrame = true
+		local conn: ConnectionHandle? = nil
+		conn = Connection.connect(url, {
 			onOpen = function()
-				if myConnGen ~= connGen then
+				local current = conn
+				if myConnGen ~= connGen or current == nil then
 					return
 				end
-				local current = currentConn
-				if current == nil then
-					return
-				end
+				dialingConn = nil
+				liveConn = current
 				local payload = handlers.buildHelloPayload(sessionId)
+				refill()
+				tokens -= 1
 				current:send(payload)
 				-- A6: flush edits buffered while the socket was down, right
 				-- after the Hello so they ride the same (resumed or fresh)
-				-- session. `current` is the raw Connection handle, so this
-				-- bypasses Handle.send's re-buffering.
-				flushOutgoing(current)
+				-- session.
+				local flushed = queueSize()
+				pump()
+				if flushed > 0 and handlers.onOutgoingFlush ~= nil then
+					handlers.onOutgoingFlush(flushed)
+				end
+				task.delay(HELLO_TIMEOUT_SEC, function()
+					if myConnGen == connGen and awaitingFirstFrame and not userClosed then
+						handlers.onError(`daemon did not answer the hello within {HELLO_TIMEOUT_SEC} s`)
+						loseConnection(myConnGen)
+					end
+				end)
 				-- Arm the heartbeat for this connection. Bumping the gen
 				-- invalidates any previous-connection timer task that
 				-- might still be sleeping. Seed lastPongAt to "now" so
@@ -272,7 +348,7 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 						if heartbeatGen ~= myGen or userClosed then
 							return
 						end
-						local socket = currentConn
+						local socket = liveConn
 						if socket == nil then
 							return
 						end
@@ -300,6 +376,7 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 				if myConnGen ~= connGen then
 					return
 				end
+				awaitingFirstFrame = false
 				-- Intercept for session tracking; never drop the frame, even
 				-- if we didn't understand the id shape.
 				local kind = payload["type"]
@@ -350,12 +427,21 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 			return
 		end
 		if myConnGen ~= connGen then
+			local stale = conn
 			pcall(function()
-				conn:close()
+				stale:close()
 			end)
 			return
 		end
-		currentConn = conn
+		if liveConn ~= conn then
+			dialingConn = conn
+		end
+		task.delay(OPEN_TIMEOUT_SEC, function()
+			if myConnGen == connGen and liveConn == nil and not userClosed then
+				handlers.onError(`daemon did not accept the connection within {OPEN_TIMEOUT_SEC} s`)
+				loseConnection(myConnGen)
+			end
+		end)
 	end
 
 	tryConnect()
@@ -363,27 +449,19 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 	local handle: Handle
 	handle = {
 		send = function(_self: Handle, payload: Payload): boolean
-			local conn = currentConn
-			if conn ~= nil then
-				return conn:send(payload)
+			if userClosed then
+				handlers.onError("send after close")
+				return false
 			end
-			-- Socket is down (transient close during backoff). Buffer the
-			-- plugin→daemon sync mutations so an edit made in the gap isn't
-			-- dropped (A6); the flush happens on the next open. Non-mutation
-			-- frames are request-scoped or regenerated on open, so they keep
-			-- the report-and-drop behavior.
-			local kind = payload["type"]
-			local isMutation = kind == "file_changed"
-				or kind == "file_created"
-				or kind == "file_deleted"
-				or kind == "file_renamed"
-			if not userClosed and isMutation then
-				enqueueOutgoing(payload)
-				-- Buffered → deferred success (flushed on the next open).
-				return true
+			if liveConn == nil and not isMutation(payload) then
+				handlers.onError("send while disconnected")
+				return false
 			end
-			handlers.onError("send while disconnected")
-			return false
+			enqueue(payload)
+			if liveConn ~= nil then
+				pump()
+			end
+			return true
 		end,
 		close = function(_self: Handle)
 			userClosed = true
@@ -394,18 +472,29 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 			if cancel ~= nil then
 				cancel()
 			end
-			local conn = currentConn
-			currentConn = nil
-			-- Drop buffered edits: the session is over and they would never
-			-- flush (scheduleReconnect/tryConnect are gated on userClosed).
-			outgoingBuffer = {}
-			table.clear(outgoingLastIdx)
+			local conn = liveConn or dialingConn
+			liveConn = nil
+			dialingConn = nil
+			table.clear(queue)
+			table.clear(lastIdx)
+			head = 1
+			tail = 0
 			if conn ~= nil then
 				conn:close()
 			end
 		end,
 		getSessionId = function(_self: Handle): string?
 			return sessionId
+		end,
+		pendingCount = function(_self: Handle): number
+			local count = 0
+			for i = head, tail do
+				local payload = queue[i]
+				if payload ~= nil and isMutation(payload) then
+					count += 1
+				end
+			end
+			return count
 		end,
 	}
 	return handle

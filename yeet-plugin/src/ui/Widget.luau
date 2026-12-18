@@ -17,8 +17,10 @@ local Discovery = require(script.Parent.Parent.net.Discovery)
 local ProjectPicker = require(script.Parent.ProjectPicker)
 local Applier = require(script.Parent.Parent.sync.Applier)
 local SourceWatcher = require(script.Parent.Parent.sync.SourceWatcher)
+local EditOrigin = require(script.Parent.Parent.sync.EditOrigin)
 local ConflictResolver = require(script.Parent.ConflictResolver)
 local BulkSyncPreview = require(script.Parent.BulkSyncPreview)
+local BulkSyncChoices = require(script.Parent.BulkSyncChoices)
 local MergePicker = require(script.Parent.MergePicker)
 local theme = require(script.Parent.theme)
 -- Used for its wrapped read/write helpers: every plugin setting goes through
@@ -34,6 +36,7 @@ type Payload = { [string]: any }
 type ConnectionHandle = {
   send: (self: ConnectionHandle, payload: Payload) -> boolean,
   close: (self: ConnectionHandle) -> (),
+  pendingCount: (self: ConnectionHandle) -> number,
 }
 type FileResolution = {
   path: string,
@@ -157,6 +160,9 @@ type ApplierHandle = {
     self: ApplierHandle,
     hook: ((expected: string, got: string) -> ())?
   ) -> (),
+  setProjectRootAcceptedHook: (self: ApplierHandle, hook: ((root: string) -> ())?) -> (),
+  setExpectedProjectRoot: (self: ApplierHandle, root: string?) -> (),
+  setLocalEditFilter: (self: ApplierHandle, filter: ((instance: Instance) -> boolean)?) -> (),
   setPendingEditProbe: (
     self: ApplierHandle,
     probe: ((path: string) -> (string?, string?))?
@@ -240,6 +246,7 @@ local PLUGIN_VERSION = "0.6.2"
 -- spread across the discovery window, which is what the picker is for.
 local DAEMON_URL = "ws://127.0.0.1:34872"
 local WIDGET_ID = "YeetMain"
+local PREVIEW_TIMEOUT_SEC = 60
 local LOG_LIMIT = 200
 
 -- The pre-multi-place auth-token key. Kept only to delete it once: see
@@ -288,6 +295,22 @@ local function lastDaemonKey(): string
 		return "yeet_lastDaemon_unsaved"
 	end
 	return "yeet_lastDaemon_" .. tostring(placeId)
+end
+
+local function lastPortKey(): string
+	return (string.gsub(lastDaemonKey(), "^yeet_lastDaemon_", "yeet_lastDaemonPort_"))
+end
+
+local function projectRootKey(): string?
+	local key = lastDaemonKey()
+	if key == "yeet_lastDaemon_unsaved" then
+		return nil
+	end
+	return (string.gsub(key, "^yeet_lastDaemon_", "yeet_projectRoot_"))
+end
+
+local function portOf(url: string): number?
+	return tonumber(string.match(url, ":(%d+)/?$"))
 end
 
 -- Drops the pre-multi-place global token once, on plugin load.
@@ -356,9 +379,9 @@ end
 
 local function WidgetView(props: ViewProps)
   local dotColor: Color3
-  if props.connected then
+  if props.connected and not props.paused then
     dotColor = theme.colors.accentAccept
-  elseif props.connecting then
+  elseif props.connected or props.connecting then
     dotColor = theme.colors.accentWarning
   else
     dotColor = theme.colors.textMuted
@@ -373,7 +396,9 @@ local function WidgetView(props: ViewProps)
   })
 
   local statusText: string
-  if props.connected then
+  if props.connected and props.paused then
+    statusText = "Paused: Studio and disk are not syncing"
+  elseif props.connected then
     statusText = "Connected"
   elseif props.connecting then
     statusText = "Connecting…"
@@ -631,6 +656,7 @@ type self = {
   connection: ConnectionHandle?,
   applier: ApplierHandle?,
   sourceWatcher: SourceWatcherHandle?,
+  editOrigin: EditOrigin.EditOrigin?,
   resolver: ConflictResolverHandle,
   syncPreview: BulkSyncPreviewHandle,
   -- Lazy: created on first use to avoid the docked widget popping at
@@ -666,6 +692,7 @@ type self = {
     skipHttpEnabledCheck: boolean,
     verboseLogging: boolean,
     autoConfirmBulkSync: boolean,
+    teamCreateOnlyMyEdits: boolean,
     daemonUrl: string,
   },
   -- Wired by init.server.luau to `settingsDock:toggle()`. Stored
@@ -685,6 +712,8 @@ type self = {
   activeScan: DiscoveryHandle?,
   scanGeneration: number,
   didInitialScan: boolean,
+  previewWaitGen: number,
+  explicitPick: boolean,
 }
 
 export type Widget = typeof(setmetatable({} :: self, Widget))
@@ -694,6 +723,7 @@ type WidgetSettings = {
   skipHttpEnabledCheck: boolean,
   verboseLogging: boolean,
   autoConfirmBulkSync: boolean,
+  teamCreateOnlyMyEdits: boolean,
   daemonUrl: string,
 }
 
@@ -749,8 +779,11 @@ function Widget.new(plugin: Plugin, initialSettings: WidgetSettings?): Widget
     -- Ensures the automatic "fill the picker on load" scan happens exactly
     -- once, rather than on every Settings save.
     didInitialScan = false,
+    previewWaitGen = 0,
+    explicitPick = false,
     applier = nil :: ApplierHandle?,
     sourceWatcher = nil :: SourceWatcherHandle?,
+    editOrigin = nil :: EditOrigin.EditOrigin?,
     resolver = resolver :: ConflictResolverHandle,
     syncPreview = syncPreview :: BulkSyncPreviewHandle,
     mergePicker = nil :: MergePickerHandle?,
@@ -770,6 +803,7 @@ function Widget.new(plugin: Plugin, initialSettings: WidgetSettings?): Widget
       skipHttpEnabledCheck = false,
       verboseLogging = false,
       autoConfirmBulkSync = false,
+      teamCreateOnlyMyEdits = true,
       daemonUrl = DAEMON_URL,
     },
     onOpenSettings = nil :: (() -> ())?,
@@ -820,6 +854,7 @@ function Widget.applySettings(self: Widget, s: {
   skipHttpEnabledCheck: boolean,
   verboseLogging: boolean,
   autoConfirmBulkSync: boolean,
+  teamCreateOnlyMyEdits: boolean,
   daemonUrl: string,
 })
   local prev = self.settings
@@ -851,7 +886,7 @@ function Widget.applySettings(self: Widget, s: {
         return
       end
       self:_onConnectPressed()
-    end)
+    end, true)
   elseif not self.didInitialScan then
     -- Auto-connect is off, so nothing else would populate the picker. Scan once
     -- on the first apply (plugin load) so the list is already filled when the
@@ -867,6 +902,7 @@ function Widget.applySettings(self: Widget, s: {
     or prev.skipHttpEnabledCheck ~= s.skipHttpEnabledCheck
     or prev.verboseLogging ~= s.verboseLogging
     or prev.autoConfirmBulkSync ~= s.autoConfirmBulkSync
+    or prev.teamCreateOnlyMyEdits ~= s.teamCreateOnlyMyEdits
   then
     self:_appendLog("settings updated")
   end
@@ -978,7 +1014,7 @@ end
 -- `_startScan` with a callback that runs once the scan has completed and the
 -- remembered selection has been restored. Used by auto-connect, which must not
 -- pick a daemon before discovery has had its say.
-function Widget._startScanThen(self: Widget, afterScan: (() -> ())?)
+function Widget._startScanThen(self: Widget, afterScan: (() -> ())?, stopAtRemembered: boolean?)
   self.didInitialScan = true
 
   -- Generation counter. `Discovery.cancel` deliberately still fires
@@ -1012,10 +1048,18 @@ function Widget._startScanThen(self: Widget, afterScan: (() -> ())?)
   -- daemons, and the empty state should say so.
   local httpFailures = 0
   local verbose = self.settings.verboseLogging
+  local rememberedId = Settings.readWrapped(self.plugin, lastDaemonKey())
+  local rememberedPort = Settings.readWrapped(self.plugin, lastPortKey())
 
   local handle = Discovery.scan({
     skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck,
     reservedClients = if self.connection ~= nil then 1 else 0,
+    preferredPorts = if typeof(rememberedPort) == "number" then { rememberedPort } else nil,
+    stopWhen = if stopAtRemembered == true and typeof(rememberedId) == "string" and rememberedId ~= ""
+      then function(entry: DaemonEntry): boolean
+        return entry.daemonId == rememberedId
+      end
+      else nil,
     log = function(message: string)
       if message:find("HTTP requests are disabled", 1, true) ~= nil then
         httpFailures += 1
@@ -1043,11 +1087,10 @@ function Widget._startScanThen(self: Widget, afterScan: (() -> ())?)
     -- falling back to the first result is how a user ends up syncing the wrong
     -- project, which is the exact failure this picker exists to prevent.
     if self.selectedDaemonId == nil then
-      local remembered = Settings.readWrapped(self.plugin, lastDaemonKey())
-      if typeof(remembered) == "string" and remembered ~= "" then
+      if typeof(rememberedId) == "string" and rememberedId ~= "" then
         for _, entry in entries do
-          if entry.daemonId == remembered then
-            self.selectedDaemonId = remembered
+          if entry.daemonId == rememberedId then
+            self.selectedDaemonId = rememberedId
             break
           end
         end
@@ -1093,6 +1136,7 @@ function Widget._onSelectDaemon(self: Widget, daemonId: string)
     return
   end
   self.selectedDaemonId = daemonId
+  self.explicitPick = true
   local failure = Settings.writeWrapped(self.plugin, lastDaemonKey(), daemonId)
   if failure ~= nil then
     self:_appendLog(`!! could not remember this project: {failure}`)
@@ -1113,6 +1157,7 @@ function Widget._onSelectManual(self: Widget)
     return
   end
   self.selectedDaemonId = nil
+  self.explicitPick = true
   local failure = Settings.clearWrapped(self.plugin, lastDaemonKey())
   if failure ~= nil then
     self:_appendLog(`!! could not clear the remembered project: {failure}`)
@@ -1188,6 +1233,10 @@ function Widget._teardownConnection(self: Widget)
     -- those deltas at the fresh plugin's `fileToInstance` map, where
     -- the cached references are stale, producing silent corruption.
     -- pcall because the socket may already be half-dead.
+    local unsent = existing:pendingCount()
+    if unsent > 0 then
+      self:_appendLog(`{unsent} unsent edit(s) stay in Studio; the next connect lists them in the sync preview`)
+    end
     pcall(function()
       existing:send({ type = "session_end" })
     end)
@@ -1204,6 +1253,11 @@ function Widget._teardownConnection(self: Widget)
     existingWatcher:destroy()
   end
   self.sourceWatcher = nil
+  local existingOrigin = self.editOrigin
+  if existingOrigin then
+    existingOrigin:destroy()
+  end
+  self.editOrigin = nil
   self.syncPreview:close()
   -- `_setConnected` short-circuits when the bool doesn't change; if
   -- we tore down a connection that never reached `onOpen` (still in
@@ -1275,8 +1329,59 @@ function Widget._onConnectPressed(self: Widget)
   end
   local applier: ApplierHandle = Applier.new(logger) :: any
   self.applier = applier
+  local rootKey = projectRootKey()
+  local boundRoot: string? = nil
+  if rootKey ~= nil then
+    local saved = Settings.readWrapped(self.plugin, rootKey)
+    if typeof(saved) == "string" and saved ~= "" then
+      boundRoot = saved
+    end
+  end
+  if self.explicitPick then
+    self.explicitPick = false
+  else
+    applier:setExpectedProjectRoot(boundRoot)
+  end
+  applier:setProjectRootAcceptedHook(function(root: string)
+    if rootKey == nil or root == boundRoot then
+      return
+    end
+    if boundRoot ~= nil then
+      self:_appendLog(`this place now syncs with {root} (was {boundRoot})`)
+    end
+    boundRoot = root
+    local failure = Settings.writeWrapped(self.plugin, rootKey, root)
+    if failure ~= nil then
+      self:_appendLog(`!! could not remember this place's project: {failure}`)
+    end
+  end)
+  local isLocalEdit: ((instance: Instance) -> boolean)? = nil
+  local previousOrigin = self.editOrigin
+  if previousOrigin ~= nil then
+    previousOrigin:destroy()
+    self.editOrigin = nil
+  end
+  if EditOrigin.teamCreateDetected() then
+    if self.settings.teamCreateOnlyMyEdits then
+      local origin = EditOrigin.new({
+        scriptEditor = game:GetService("ScriptEditorService"),
+        selection = game:GetService("Selection"),
+        changeHistory = game:GetService("ChangeHistoryService"),
+        now = os.clock,
+      })
+      self.editOrigin = origin
+      isLocalEdit = function(instance: Instance): boolean
+        return origin:isLocal(instance)
+      end
+      self:_appendLog("Team Create: syncing only your edits; collaborators' edits stay in Studio")
+    else
+      self:_appendLog("Team Create: syncing every edit, including collaborators'")
+    end
+  end
+  applier:setLocalEditFilter(isLocalEdit)
   local sourceWatcher = SourceWatcher.new({
     log = logger,
+    isLocalEdit = isLocalEdit,
     hash = function(content)
       return applier:hash(content)
     end,
@@ -1544,10 +1649,8 @@ function Widget._onConnectPressed(self: Widget)
     end
     confirmDaemon(daemonId)
   end)
-  applier:setProjectRootMismatchHook(function(expected: string, got: string)
-    self:_appendLog(
-      `!! daemon switched project_root ({expected} -> {got}); disconnecting to avoid cross-project corruption`
-    )
+  applier:setProjectRootMismatchHook(function(_expected: string, got: string)
+    self:_appendLog(`!! disconnected: the daemon serves a different project than this place ({got})`)
     -- Defer the teardown: we're inside applier:dispatch, itself inside the
     -- socket MessageReceived handler; tearing the connection down mid-stack
     -- would disconnect the very signal we are running in.
@@ -1610,6 +1713,15 @@ function Widget._onConnectPressed(self: Widget)
       snapshot = snapshot,
     })
     self:_appendLog(`-> studio_snapshot_report ({#snapshot} file(s))`)
+    self.previewWaitGen += 1
+    local waitGen = self.previewWaitGen
+    task.delay(PREVIEW_TIMEOUT_SEC, function()
+      if self.previewWaitGen == waitGen and self.connection == current then
+        self:_appendLog(
+          `!! the daemon sent no sync preview in {PREVIEW_TIMEOUT_SEC} s. It may be older than this plugin: update the daemon, then reconnect.`
+        )
+      end
+    end)
   end)
   self.resolver:setHandlers({
     onResolve = function(resolution)
@@ -1713,6 +1825,7 @@ function Widget._onConnectPressed(self: Widget)
     for _, entry in self.daemons do
       if entry.daemonId == selectedId then
         url = entry.url
+        Settings.writeWrapped(self.plugin, lastPortKey(), entry.port)
         -- Known before the socket opens, so the Hello can carry this project's
         -- stored token on the very first attempt instead of re-pairing once.
         connectionDaemonId = selectedId
@@ -1738,11 +1851,19 @@ function Widget._onConnectPressed(self: Widget)
         resolved(nil)
         return nil
       end
-      local scan = Discovery.scan({ skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck }, function(entries: { DaemonEntry })
+      local currentPort = portOf(currentUrl)
+      local scan = Discovery.scan({
+        skipHttpEnabledCheck = self.settings.skipHttpEnabledCheck,
+        preferredPorts = if currentPort ~= nil then { currentPort } else nil,
+        stopWhen = function(entry: DaemonEntry): boolean
+          return entry.daemonId == daemonId
+        end,
+      }, function(entries: { DaemonEntry })
         for _, entry in entries do
           if entry.daemonId == daemonId then
             if entry.url ~= currentUrl then
               self:_appendLog(`{entry.projectName} daemon moved to {entry.url}`)
+              Settings.writeWrapped(self.plugin, lastPortKey(), entry.port)
             end
             resolved(entry.url)
             return
@@ -1835,12 +1956,19 @@ function Widget._onConnectPressed(self: Widget)
       -- Pause suppresses incoming DataModel mutations. Other message
       -- kinds (project_opened/resumed/conflict_detected/bulk_sync_*)
       -- still flow through so the dock UI keeps working — only the
-      -- "apply this content to a Studio script" frames are dropped.
+      -- "apply this content to a Studio script" frames are refused with
+      -- `file_apply_failed`, so the daemon does not count them as applied.
       -- The user clicking Resume forces a reconnect so the daemon's
       -- pending_deltas replays whatever we missed.
       if self.paused then
         local kind = payload and payload.type
-        if kind == "file_changed" or kind == "file_created" or kind == "file_deleted" then
+        if kind == "file_changed" or kind == "file_created" or kind == "file_deleted" or kind == "file_renamed" then
+          local path = if kind == "file_renamed" then payload.new_path else payload.path
+          local current = self.connection
+          if current ~= nil and typeof(path) == "string" then
+            current:send({ type = "file_apply_failed", path = path, reason = "sync paused in Studio" })
+          end
+          self:_appendLog(`paused: not applied {tostring(path)} (resume to catch up)`)
           return
         end
       end
@@ -1895,6 +2023,26 @@ function Widget._onBulkSyncPreview(self: Widget, payload: Payload)
     return
   end
   local typedEntries: { BulkSyncPreviewEntry } = entries :: any
+  self.previewWaitGen += 1
+  local live = self.connection
+  if live ~= nil and #typedEntries == 0 then
+    live:send({ type = "bulk_sync_cancel", request_id = requestId })
+    self:_appendLog("sync preview: Studio and disk already match")
+    return
+  end
+  if live ~= nil and self.settings.autoConfirmBulkSync then
+    local resolutions = BulkSyncChoices.autoResolutions(typedEntries :: any)
+    if resolutions ~= nil then
+      live:send({
+        type = "bulk_sync_confirm",
+        request_id = requestId,
+        resolutions = resolutions,
+      })
+      self:_appendLog(`sync preview auto-confirmed: {#resolutions} file(s), each keeping the side that changed`)
+      return
+    end
+    self:_appendLog("sync preview needs you: some files changed on both sides, have no sync base, or would be deleted")
+  end
   -- Loud, dedicated log line for the "interface não aparece no bootstrap"
   -- triage. If the user sees this and the dock is still invisible, the
   -- problem is the dock's WidgetGui state in Studio (off-screen position,
