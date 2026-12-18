@@ -153,7 +153,6 @@ async fn long_session_with_over_1000_broadcasts_keeps_the_session_resumable() ->
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: 100 frames/s rate limiter silently drops plugin frames"]
 async fn burst_of_600_studio_creates_all_reach_disk() -> Result<()> {
     let ws = Workspace::with_text(&[("src/Seed.luau", "seed")])?;
     let daemon = ws.start()?;
@@ -176,7 +175,6 @@ async fn burst_of_600_studio_creates_all_reach_disk() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: 100 frames/s rate limiter silently drops plugin frames"]
 async fn studio_edit_sent_right_after_acking_a_300_file_checkout_is_not_dropped() -> Result<()> {
     let files: Vec<(String, String)> = (0..300).map(|i| (format!("src/Many/F{i:03}.luau"), format!("return {i}"))).collect();
     let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();

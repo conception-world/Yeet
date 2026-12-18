@@ -119,14 +119,10 @@ const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// signal is "did the bootstrap-sized message actually fit?", not raw frame
 /// counts.
 const WS_LARGE_FRAME_LOG_BYTES: usize = 1024 * 1024;
-/// Per-connection inbound frame rate cap in messages per second. Healthy
-/// usage tops out around the SourceWatcher's 5 Hz debounce per file × a
-/// handful of concurrently-edited files; the cap leaves >10× headroom and
-/// just protects against a buggy or compromised client flooding the
-/// daemon's main loop with parse work. Sized in tokens so a brief burst
-/// (e.g. opening a place spams 50 FileChanged echoes) doesn't trip it.
-const RATE_LIMIT_CAPACITY: f64 = 100.0;
-const RATE_LIMIT_PER_SEC: f64 = 100.0;
+/// Per-connection inbound frame rate cap in messages per second. Above it
+/// the reader is throttled (back-pressure), frames are never dropped.
+const RATE_LIMIT_CAPACITY: f64 = 2000.0;
+const RATE_LIMIT_PER_SEC: f64 = 2000.0;
 /// Wall-clock window after which a connection that has neither read nor
 /// written anything is considered dead and dropped. The plugin's heartbeat
 /// (T2.1, ping every 30s) keeps a healthy session well inside this window;
@@ -5063,27 +5059,19 @@ async fn run_plugin_session(
                 Some(Ok(frame)) => {
                     last_activity = std::time::Instant::now();
                     // Refill the token bucket using elapsed wall-clock,
-                    // then consume one token. A starved bucket means we
-                    // received >RATE_LIMIT_PER_SEC frames in the last
-                    // second — way past anything organic, almost
-                    // certainly a buggy or hostile client. Drop the
-                    // frame with a warn instead of letting it dominate
-                    // the daemon's main loop.
-                    let now = std::time::Instant::now();
-                    let elapsed = now
-                        .duration_since(limiter_last_refill)
-                        .as_secs_f64();
-                    limiter_tokens = (limiter_tokens
-                        + elapsed * RATE_LIMIT_PER_SEC)
-                        .min(RATE_LIMIT_CAPACITY);
-                    limiter_last_refill = now;
-                    if limiter_tokens < 1.0 {
-                        warn!(
-                            %peer,
-                            cap = RATE_LIMIT_PER_SEC,
-                            "client frame dropped: per-connection rate limit exceeded"
-                        );
-                        continue;
+                    // then consume one token.
+                    // AVISO: a starved bucket must stall the reader, never `continue`; a dropped plugin frame is a lost Studio edit.
+                    loop {
+                        let now = std::time::Instant::now();
+                        limiter_tokens = (limiter_tokens
+                            + now.duration_since(limiter_last_refill).as_secs_f64() * RATE_LIMIT_PER_SEC)
+                            .min(RATE_LIMIT_CAPACITY);
+                        limiter_last_refill = now;
+                        if limiter_tokens >= 1.0 {
+                            break;
+                        }
+                        debug!(%peer, cap = RATE_LIMIT_PER_SEC, "throttling client: per-connection rate limit reached");
+                        tokio::time::sleep(Duration::from_secs_f64((1.0 - limiter_tokens) / RATE_LIMIT_PER_SEC)).await;
                     }
                     limiter_tokens -= 1.0;
                     let mut reply: Option<ServerMsg> = None;
