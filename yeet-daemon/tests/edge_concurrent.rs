@@ -414,3 +414,21 @@ async fn bulk_resolution_of_a_conflicted_path_lets_it_sync_again() -> Result<()>
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_edit_racing_a_plugin_delete_inside_the_debounce_window_is_never_silently_deleted() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "local x = 0\nreturn x\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.pump(Duration::from_millis(200), Duration::from_millis(400)).await;
+    ws.write("src/A.luau", b"local x = 1 -- from VS Code\nreturn x\n");
+    plugin.delete("src/A.luau").await?;
+    plugin.pump(Duration::from_millis(400), SETTLE).await;
+    let disk = ws.read("src/A.luau").unwrap_or_default();
+    let conflict = !plugin.seen("conflict_detected").is_empty();
+    assert!(
+        conflict || disk.contains("from VS Code"),
+        "VS Code edit was deleted by a concurrent Studio delete; disk now {disk:?}, no conflict_detected"
+    );
+    Ok(())
+}

@@ -2030,6 +2030,38 @@ async fn delete_from_fs(
     let fs_rel = guard.fs_rel_for(path);
     let abs = resolve_inside(&guard.root, &fs_rel)
         .with_context(|| format!("refusing to delete unsafe path {path}"))?;
+    let previous = match std::fs::read_to_string(&abs) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e).with_context(|| format!("read {} before deleting it", abs.display()));
+        }
+    };
+    // AVISO: keep this re-check right before the delete; tree_fs lags the watcher and skipping it deletes unseen disk edits.
+    if let Some(raw) = &previous {
+        let (disk_content, disk_meta) = normalize_from_disk(raw);
+        let disk_sha = sha256_hex(disk_content.as_bytes());
+        let known = guard.tree_fs.get(path);
+        if known.map(|e| e.sha256.as_str()) != Some(disk_sha.as_str()) {
+            warn!(path = %path, "disk changed before the watcher reported it; merging instead of deleting");
+            let kind = known
+                .or_else(|| guard.tree_base.get(path))
+                .map(|e| e.kind)
+                .or_else(|| path.rsplit('/').next().and_then(classify).map(|(_, k)| k))
+                .unwrap_or(ScriptKind::ModuleScript);
+            guard.tree_fs.insert(
+                path.to_owned(),
+                TreeEntry {
+                    kind,
+                    content: disk_content,
+                    sha256: disk_sha,
+                },
+            );
+            guard.meta.insert(path.to_owned(), disk_meta);
+            drop(guard);
+            return Box::pin(reconcile_path(state, path, bcast_tx)).await;
+        }
+    }
     if abs.is_file() {
         std::fs::remove_file(&abs)
             .with_context(|| format!("remove {}", abs.display()))?;
