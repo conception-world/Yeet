@@ -624,6 +624,8 @@ local function resetPerSessionState(self: Applier)
 	self.appliedAttributes = {}
 end
 
+local HASH_SLICE_SEC = 0.008
+
 local function applyProjectOpenedForPreview(self: Applier, project: Project)
 	-- Wipe per-session state the same way the apply path does — the preview
 	-- will drive fresh materializations as the user confirms resolutions.
@@ -631,6 +633,7 @@ local function applyProjectOpenedForPreview(self: Applier, project: Project)
 	-- (the legacy re-bootstrap path already cleared them); routing both paths
 	-- through resetPerSessionState keeps them from diverging again.
 	resetPerSessionState(self)
+	self.bootstrapped = false
 
 	self.bootstrapGen += 1
 	local gen = self.bootstrapGen
@@ -644,10 +647,6 @@ local function applyProjectOpenedForPreview(self: Applier, project: Project)
 	self.mappings = result.mappings
 	self.deferredMounts = result.deferred
 	self.fixedClass = result.fixedClass
-	-- Mark as bootstrapped so that `applyFileCreated` / `applyFileChanged` /
-	-- `applyFileDeleted` triggered by the daemon's per-resolution broadcasts
-	-- after `BulkSyncConfirm` aren't rejected with "ignored before bootstrap".
-	self.bootstrapped = true
 
 	-- Package the Studio side for the wire AND populate `fileToInstance`
 	-- in lockstep. Wiring up the discovered instances right here is what
@@ -659,6 +658,7 @@ local function applyProjectOpenedForPreview(self: Applier, project: Project)
 	local snapshot: {
 		{ path: string, kind: ScriptKind, content: string, sha256: string }
 	} = {}
+	local sliceStart = os.clock()
 	for _, entry in result.scripts do
 		local sha = Sha256.hex(entry.studio_content)
 		table.insert(snapshot, {
@@ -670,7 +670,16 @@ local function applyProjectOpenedForPreview(self: Applier, project: Project)
 		self.fileToInstance[entry.path] = entry.instance
 		self.instanceToPath[entry.instance] = entry.path
 		registerTracked(self, entry.path, entry.instance, sha, #entry.studio_content)
+		if os.clock() - sliceStart > HASH_SLICE_SEC then
+			task.wait()
+			sliceStart = os.clock()
+			if gen ~= self.bootstrapGen then
+				self.log("bootstrap: superseded by a newer session; discarded")
+				return
+			end
+		end
 	end
+	self.bootstrapped = true
 
 	self:startLiveWatcher()
 
@@ -899,6 +908,20 @@ end
 -- confirms the DataModel now holds the pushed content (sha echoes it; empty for
 -- a delete); `notifyApplyFailed` reports that the push did NOT land so the daemon
 -- leaves tree_base put and re-detects the divergence.
+local NOT_READY_REASON = "Studio is not ready: the sync preview is not finished"
+
+local function kindFromPath(path: string): ScriptKind?
+	local name = (path:match("([^/]+)$") or path):lower()
+	if name:match("%.server%.luau?$") then
+		return "script"
+	elseif name:match("%.client%.luau?$") then
+		return "local_script"
+	elseif name:match("%.luau?$") then
+		return "module_script"
+	end
+	return nil
+end
+
 local function notifyApplied(self: Applier, path: string, sha256: string)
 	local hook = self.onApplied
 	if hook ~= nil then
@@ -916,6 +939,7 @@ end
 local function applyFileCreated(self: Applier, msg: any)
 	if not self.bootstrapped then
 		self.log(`ignored FileCreated before bootstrap: {msg.path}`)
+		notifyApplyFailed(self, msg.path, NOT_READY_REASON)
 		return
 	end
 	local snap: FileSnapshot = {
@@ -925,6 +949,7 @@ local function applyFileCreated(self: Applier, msg: any)
 		sha256 = msg.sha256,
 	}
 	local created: Instance? = nil
+	local priorSource: string? = nil
 	-- Mute the live watcher while WE create the instance: materializeFile
 	-- parents it synchronously, firing `DescendantAdded` before fileToInstance
 	-- is set, so without this the watcher would echo a `file_created` for the
@@ -934,7 +959,7 @@ local function applyFileCreated(self: Applier, msg: any)
 	local prevApplying = self.applyingDaemonCreate
 	self.applyingDaemonCreate = true
 	local ok, err = withRecording("YeetFileCreated", function()
-		created = TreeBuilder.materializeFile(snap, self.mappings, self.fixedClass, self.deferredMounts)
+		created, priorSource = TreeBuilder.materializeFile(snap, self.mappings, self.fixedClass, self.deferredMounts)
 		if created ~= nil then
 			self.fileToInstance[snap.path] = created
 			self.instanceToPath[created] = snap.path
@@ -946,7 +971,17 @@ local function applyFileCreated(self: Applier, msg: any)
 		notifyApplyFailed(self, snap.path, `create failed: {err}`)
 		return
 	end
-	if created ~= nil then
+	if created ~= nil and priorSource ~= nil then
+		local studioSource: string = priorSource
+		local studioSha = Sha256.hex(studioSource)
+		registerTracked(self, snap.path, created, studioSha, #studioSource)
+		self.log(`+ {snap.path} (a different script already exists in Studio; kept it)`)
+		notifyApplyFailed(self, snap.path, "a different script already exists in Studio at this path")
+		local hook = self.onBootstrapDiverge
+		if hook ~= nil then
+			hook(snap.path, snap.kind, studioSource, studioSha)
+		end
+	elseif created ~= nil then
 		registerTracked(self, snap.path, created, snap.sha256, #snap.content)
 		self.log(`+ {snap.path}`)
 		notifyApplied(self, snap.path, snap.sha256)
@@ -959,12 +994,24 @@ end
 local function applyFileChanged(self: Applier, msg: any)
 	if not self.bootstrapped then
 		self.log(`ignored FileChanged before bootstrap: {msg.path}`)
+		notifyApplyFailed(self, msg.path, NOT_READY_REASON)
 		return
 	end
 	local inst = self.fileToInstance[msg.path]
+	local tracked: Instance? = inst
+	local inferredKind = if tracked == nil then kindFromPath(msg.path) else nil
+	if inferredKind ~= nil then
+		applyFileCreated(self, {
+			path = msg.path,
+			kind = inferredKind,
+			content = msg.content,
+			sha256 = msg.sha256,
+		})
+		return
+	end
 	if inst == nil then
-		-- Unknown path: we can't re-materialize without the `kind` field,
-		-- which FileChanged doesn't carry. Logged so the mismatch surfaces.
+		-- Unknown non-script path: no kind can be inferred from the file name,
+		-- so it cannot be materialized here. Logged so the mismatch surfaces.
 		-- A4: NAK so the daemon does NOT believe this synced — this is the
 		-- `fileToInstance[path]==nil` swallow the finding is about.
 		self.log(`~ {msg.path} (unknown; skipped)`)
@@ -1033,6 +1080,7 @@ end
 
 local function applyFileDeleted(self: Applier, msg: any)
 	if not self.bootstrapped then
+		notifyApplyFailed(self, msg.path, NOT_READY_REASON)
 		return
 	end
 	local inst = self.fileToInstance[msg.path]
@@ -1132,6 +1180,7 @@ end
 local function applyFileRenamed(self: Applier, msg: any)
 	if not self.bootstrapped then
 		self.log(`ignored FileRenamed before bootstrap: {msg.old_path}->{msg.new_path}`)
+		notifyApplyFailed(self, msg.new_path, NOT_READY_REASON)
 		return
 	end
 	local oldPath: string = msg.old_path
