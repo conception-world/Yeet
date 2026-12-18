@@ -533,6 +533,7 @@ async function startDaemonInner(): Promise<void> {
 		env: {
 			...process.env,
 			RUST_LOG: process.env["RUST_LOG"] ?? "yeet_daemon=info",
+			YEET_EDITOR: "vscode",
 		},
 	});
 

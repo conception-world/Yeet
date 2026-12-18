@@ -326,6 +326,8 @@ export class YeetControlChannel extends EventEmitter {
 			return;
 		}
 		switch (parsed.type) {
+			case "auth_ok":
+				return;
 			case "open_project_request": {
 				const frame = parsed as OpenProjectRequest;
 				this.emit("open-project", frame.path);
