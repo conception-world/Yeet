@@ -227,6 +227,27 @@ impl Daemon {
             .collect()
     }
 
+    pub async fn extension(&self) -> Result<(Ws, Value)> {
+        let (mut ws, _) = connect_async(self.url()).await.context("ws connect")?;
+        let hello = json!({"type": "hello", "version": "0.6.2", "role": "extension", "studio_snapshot": [], "auth_token": self.token()});
+        ws.send(Message::Text(hello.to_string())).await.context("send hello")?;
+        let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .ok()
+            .flatten()
+            .and_then(Result::ok)
+            .and_then(|m| m.into_text().ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or(Value::Null);
+        Ok((ws, first))
+    }
+
+    pub async fn shutdown(&self) -> Result<Ws> {
+        let (mut ws, _) = self.extension().await?;
+        ws.send(Message::Text(json!({"type": "shutdown"}).to_string())).await.context("send shutdown")?;
+        Ok(ws)
+    }
+
     pub async fn plugin(&self) -> Result<Plugin> {
         let mut p = Plugin::connect(&self.url(), &self.token(), None).await?;
         p.wait_type("project_opened", Duration::from_secs(60)).await?;

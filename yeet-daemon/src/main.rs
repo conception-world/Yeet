@@ -190,6 +190,8 @@ const FS_RENAME_PAIR_TTL: Duration = Duration::from_millis(250);
 /// short enough that the LSP sees a fresh map within a fraction of a second.
 const SOURCEMAP_DEBOUNCE: Duration = Duration::from_millis(300);
 const BASE_PERSIST_INTERVAL: Duration = Duration::from_millis(250);
+const SHUTDOWN_QUIET: Duration = Duration::from_millis(200);
+const SHUTDOWN_DRAIN: Duration = Duration::from_millis(1500);
 
 struct CliArgs {
     project_root: PathBuf,
@@ -509,7 +511,7 @@ async fn main() -> Result<()> {
         () = SHUTDOWN.notified() => Ok(()),
     };
 
-    flush_base(&state).await;
+    drain_for_shutdown(&state).await;
 
     // Clean exit: drop our row. A SIGKILL, a panic, or a force-quit skips this
     // entirely, which is exactly why readers prune by probing the port rather
@@ -699,6 +701,7 @@ async fn event_pump(
     bcast_tx: broadcast::Sender<Arc<ServerMsg>>,
 ) {
     while let Some(event) = fs_rx.recv().await {
+        let _busy = Busy::new();
         if let Err(e) = handle_fs_event(&state, event, &bcast_tx).await {
             warn!(error = ?e, "fs event handling failed");
         }
@@ -723,28 +726,89 @@ async fn event_pump(
 async fn sourcemap_writer(
     state: SharedState,
     mut rx: mpsc::UnboundedReceiver<()>,
-    mut last_sig: Option<u64>,
+    last_sig: Option<u64>,
 ) {
+    *SOURCEMAP_SIG.lock().await = last_sig;
     while rx.recv().await.is_some() {
         tokio::time::sleep(SOURCEMAP_DEBOUNCE).await;
         // Drain everything that piled up during the debounce window.
         while rx.try_recv().is_ok() {}
-        let guard = state.read().await;
-        let sig = sourcemap::structure_signature(&guard.project, &guard.tree_fs);
-        if last_sig == Some(sig) {
-            continue;
-        }
-        let root = guard.root.clone();
-        let value = sourcemap::build_sourcemap(&guard.project, &guard.tree_fs, &guard.package_remaps);
-        drop(guard);
-        match sourcemap::write_value(&root, &value) {
-            Ok(sourcemap::WriteOutcome::Wrote) => last_sig = Some(sig),
-            // Leave `last_sig` untouched so the next structural change retries.
-            // `write_value` already logged why it skipped.
-            Ok(sourcemap::WriteOutcome::SkippedForeign) => {}
-            Err(e) => warn!(error = ?e, "failed to write sourcemap.json"),
-        }
+        write_sourcemap_if_changed(&state).await;
     }
+}
+
+static SOURCEMAP_SIG: std::sync::LazyLock<Mutex<Option<u64>>> = std::sync::LazyLock::new(|| Mutex::new(None));
+
+async fn write_sourcemap_if_changed(state: &SharedState) {
+    let mut last_sig = SOURCEMAP_SIG.lock().await;
+    let guard = state.read().await;
+    let sig = sourcemap::structure_signature(&guard.project, &guard.tree_fs);
+    if *last_sig == Some(sig) {
+        return;
+    }
+    let root = guard.root.clone();
+    let value = sourcemap::build_sourcemap(&guard.project, &guard.tree_fs, &guard.package_remaps);
+    drop(guard);
+    match sourcemap::write_value(&root, &value) {
+        Ok(sourcemap::WriteOutcome::Wrote) => *last_sig = Some(sig),
+        // Leave `last_sig` untouched so the next structural change retries.
+        // `write_value` already logged why it skipped.
+        Ok(sourcemap::WriteOutcome::SkippedForeign) => {}
+        Err(e) => warn!(error = ?e, "failed to write sourcemap.json"),
+    }
+}
+
+static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_ACTIVITY: std::sync::LazyLock<std::sync::Mutex<Instant>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Instant::now()));
+
+struct Busy;
+
+impl Busy {
+    fn new() -> Self {
+        INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        *LAST_ACTIVITY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+        INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+async fn drain_for_shutdown(state: &SharedState) {
+    let began = Instant::now();
+    loop {
+        let quiet = LAST_ACTIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .elapsed()
+            >= SHUTDOWN_QUIET;
+        let idle = quiet && INFLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0;
+        let settled = {
+            let guard = state.read().await;
+            guard.pending_applies.is_empty() || !guard.plugin_sessions.values().any(|c| c.attached)
+        };
+        if idle && settled {
+            break;
+        }
+        if began.elapsed() >= SHUTDOWN_DRAIN {
+            warn!(
+                inflight = INFLIGHT.load(std::sync::atomic::Ordering::Acquire),
+                unconfirmed = state.read().await.pending_applies.len(),
+                "shutdown: drain window over; exiting with work still in flight"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if state.read().await.sourcemap_tx.is_some() {
+        write_sourcemap_if_changed(state).await;
+    }
+    flush_base(state).await;
+    info!(elapsed_ms = began.elapsed().as_millis(), "shutdown: flushed");
 }
 
 async fn handle_fs_event(
@@ -5312,6 +5376,7 @@ async fn plugin_session_loop(
                     break;
                 }
                 Some(Ok(frame)) => {
+                    let _busy = Busy::new();
                     last_activity = std::time::Instant::now();
                     // Refill the token bucket using elapsed wall-clock,
                     // then consume one token.

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use common::edge::{Plugin, Workspace, eventually, metric, start_at};
+use futures_util::SinkExt;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -202,3 +203,37 @@ async fn two_daemons_on_the_same_folder_do_not_fight_over_disk_writes() -> Resul
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_flushes_edits_still_in_flight_and_persists_the_base() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'a'")])?;
+    let mut daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.report_snapshot().await?;
+    let (mut ext, _) = daemon.extension().await?;
+    for i in 0..40 {
+        plugin.create(&format!("src/New{i:02}.luau"), &format!("return {i}")).await?;
+    }
+    ws.write("src/A.luau", b"return 'disk edit right before shutdown'");
+    ext.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type": "shutdown"}).to_string()))
+        .await?;
+    let began = std::time::Instant::now();
+    plugin.pump(Duration::from_millis(1500), Duration::from_secs(4)).await;
+    let exited = eventually(Duration::from_secs(4), || daemon.exited()).await;
+    assert!(exited.is_some(), "daemon did not exit after shutdown");
+    metric("shutdown_flush", began.elapsed());
+    let disk = ws.scripts();
+    let landed = (0..40).filter(|i| disk.get(&format!("src/New{i:02}.luau")) == Some(&format!("return {i}"))).count();
+    assert_eq!(landed, 40, "only {landed}/40 Studio creates sent right before shutdown reached disk");
+    let sourcemap = std::fs::read_to_string(ws.abs("sourcemap.json")).unwrap_or_default();
+    assert!(sourcemap.contains("New39"), "sourcemap.json was not flushed on shutdown");
+    let base = yeet_daemon::tree::load_base_tree(ws.root())?.unwrap_or_default();
+    assert!(base.contains_key("src/New39.luau"), "the base tree was not persisted on shutdown");
+    assert_eq!(
+        base.get("src/A.luau").map(|e| e.content.as_str()),
+        Some("return 'disk edit right before shutdown'"),
+        "the disk edit in the watcher's debounce window was not pushed, acknowledged and persisted before exit"
+    );
+    Ok(())
+}
+
