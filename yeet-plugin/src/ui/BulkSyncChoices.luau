@@ -54,6 +54,13 @@ function BulkSyncChoices.isDestructive(action: Action): boolean
 	return action == "delete_from_studio" or action == "delete_from_ide"
 end
 
+function BulkSyncChoices.bulkChoice(status: string, choice: Choice): Choice?
+	if BulkSyncChoices.isDestructive(BulkSyncChoices.actionFor(status, choice)) then
+		return nil
+	end
+	return choice
+end
+
 function BulkSyncChoices.defaultChoice(entry: Entry): Choice?
 	local side = BulkSyncChoices.changedSide(entry)
 	local choice: Choice

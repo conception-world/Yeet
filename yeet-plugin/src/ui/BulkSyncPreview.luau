@@ -808,7 +808,10 @@ end
 
 local function pickAll(self: BulkSyncPreview, choice: Choice)
   for _, entry in self.entries do
-    self.choices[entry.path] = choice
+    local safe = BulkSyncChoices.bulkChoice(entry.status, choice)
+    if safe ~= nil then
+      self.choices[entry.path] = safe
+    end
   end
   self:_rerender()
 end

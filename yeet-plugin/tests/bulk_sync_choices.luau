@@ -56,6 +56,13 @@ check(
 	Choices.autoResolutions({ { path = "a", status = "ide_only", [SIDE] = "studio" } }) == nil
 )
 
+check("resolve all as Studio keeps a modified row on Studio", Choices.bulkChoice("modified", "studio") == "studio")
+check("resolve all as Studio pushes a Studio only row to disk", Choices.bulkChoice("studio_only", "studio") == "studio")
+check("resolve all as Studio never deletes an ide only file", Choices.bulkChoice("ide_only", "studio") == nil)
+check("resolve all as IDE never deletes a studio only script", Choices.bulkChoice("studio_only", "ide") == nil)
+check("resolve all as IDE pulls an ide only file", Choices.bulkChoice("ide_only", "ide") == "ide")
+check("resolve all as Ignore skips every row", Choices.bulkChoice("ide_only", "ignore") == "ignore")
+
 if failures > 0 then
 	error(`{failures} check(s) failed`)
 end
