@@ -34,6 +34,7 @@ type Payload = { [string]: any }
 type ConnectionHandle = {
   send: (self: ConnectionHandle, payload: Payload) -> boolean,
   close: (self: ConnectionHandle) -> (),
+  pendingCount: (self: ConnectionHandle) -> number,
 }
 type FileResolution = {
   path: string,
@@ -1188,6 +1189,10 @@ function Widget._teardownConnection(self: Widget)
     -- those deltas at the fresh plugin's `fileToInstance` map, where
     -- the cached references are stale, producing silent corruption.
     -- pcall because the socket may already be half-dead.
+    local unsent = existing:pendingCount()
+    if unsent > 0 then
+      self:_appendLog(`{unsent} unsent edit(s) stay in Studio; the next connect lists them in the sync preview`)
+    end
     pcall(function()
       existing:send({ type = "session_end" })
     end)
