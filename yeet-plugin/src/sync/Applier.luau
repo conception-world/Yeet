@@ -1155,6 +1155,7 @@ local function pruneEmptyFolders(self: Applier, from: Instance?)
 		and #cursor:GetChildren() == 0
 	do
 		local parent = cursor.Parent
+		TreeBuilder.createdFolders[cursor] = nil
 		cursor:Destroy()
 		cursor = parent
 	end

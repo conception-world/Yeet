@@ -100,7 +100,8 @@ export type BuildResult = {
 
 local WALK_FRAME_BUDGET_SEC = 0.008
 
-local createdFolders: { [Instance]: true } = setmetatable({}, { __mode = "k" }) :: any
+-- AVISO: weak keys lose Roblox Instance wrappers while the folder still exists, so empty folders were never pruned
+local createdFolders: { [Instance]: true } = {}
 
 local function newFrameBudget(): () -> ()
 	local frameStart = os.clock()
