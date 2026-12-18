@@ -1737,6 +1737,7 @@ function Widget._onConnectPressed(self: Widget)
         type = "conflict_resolved",
         resolutions = { resolution },
       })
+      self.syncPreview:removeEntry(resolution.path)
     end,
     onCancel = function()
       self:_appendLog("conflict UI cancelled")
@@ -1798,6 +1799,7 @@ function Widget._onConnectPressed(self: Widget)
             -- doesn't keep showing a now-resolved entry. The daemon
             -- removes its pending_conflicts entry on receive.
             self.resolver:removeConflict(applyPath)
+            self.syncPreview:removeEntry(applyPath)
           end,
           onCancel = function(cancelPath)
             self:_appendLog(`line-by-line cancelled: {cancelPath}`)
