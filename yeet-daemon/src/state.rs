@@ -347,10 +347,14 @@ impl ProjectState {
         let has_base = persisted.is_some();
         state.tree_base = persisted.unwrap_or_default();
         state.rescan_fs()?;
-        if !has_base {
+        if has_base {
+            state.unconfirmed_base =
+                load_unconfirmed_base(root).unwrap_or_else(|| state.tree_base.keys().cloned().collect());
+        } else {
             // First run: trust whatever's on disk as the canonical base.
             state.tree_base.clone_from(&state.tree_fs);
             state.unconfirmed_base = state.tree_base.keys().cloned().collect();
+            save_unconfirmed_base(root, &state.unconfirmed_base).context("initial unconfirmed-base write")?;
             tree::save_base_tree(root, &state.tree_base)
                 .context("initial base-tree write")?;
         }
@@ -980,6 +984,7 @@ impl ProjectState {
             if self.unconfirmed_base.remove(d) {
                 self.unconfirmed_base.insert(s.clone());
             }
+            self.base_dirty.store(true, Ordering::Release);
             self.name_aliases.insert(s.clone(), d.clone());
             paired = true;
         }
@@ -1168,6 +1173,11 @@ impl ProjectState {
     /// holding the write lock invoke this for free; a content-only edit must
     /// NOT call it — the writer's signature guard would skip the rewrite anyway,
     /// but keeping the trigger structural avoids waking it needlessly.
+    pub fn base_confirmed(&self, path: &str) -> bool {
+        !self.unconfirmed_base.contains(path)
+            || self.tree_studio.get(path).zip(self.tree_base.get(path)).is_some_and(|(s, b)| s.sha256 == b.sha256)
+    }
+
     pub fn mark_sourcemap_dirty(&self) {
         if let Some(tx) = &self.sourcemap_tx {
             let _ = tx.send(());
@@ -1483,13 +1493,36 @@ fn load_name_aliases(root: &Path) -> BTreeMap<String, String> {
 }
 
 fn save_name_aliases(root: &Path, aliases: &BTreeMap<String, String>) -> Result<()> {
-    let path = root.join(NAME_ALIASES_FILE);
+    write_json_atomic(root, NAME_ALIASES_FILE, aliases)
+}
+
+fn write_json_atomic(root: &Path, rel: &str, value: &impl serde::Serialize) -> Result<()> {
+    let path = root.join(rel);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(aliases)?).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, &path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+}
+
+const UNCONFIRMED_BASE_FILE: &str = ".yeet/unconfirmed-base.json";
+
+pub fn save_unconfirmed_base(root: &Path, keys: &HashSet<String>) -> Result<()> {
+    write_json_atomic(root, UNCONFIRMED_BASE_FILE, &keys.iter().collect::<std::collections::BTreeSet<_>>())
+}
+
+fn load_unconfirmed_base(root: &Path) -> Option<HashSet<String>> {
+    match std::fs::read(root.join(UNCONFIRMED_BASE_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(HashSet::new()),
+        Err(e) => {
+            tracing::warn!(error = %e, "unconfirmed base unreadable; treating every base entry as unconfirmed");
+            None
+        }
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .inspect_err(|e| tracing::warn!(error = %e, "unconfirmed base unreadable; treating every base entry as unconfirmed"))
+            .ok(),
+    }
 }
 
 /// Writes `id` to `<root>/.yeet/session.json`. Failure is non-fatal — the

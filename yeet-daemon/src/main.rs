@@ -2172,7 +2172,7 @@ fn read_unless_changed_unseen(
 fn backup_unless_base(guard: &ProjectState, path: &str, fs_rel: &str, bytes: &[u8]) -> Result<Option<String>> {
     if let Ok(raw) = std::str::from_utf8(bytes) {
         let sha = sha256_hex(normalize_from_disk(raw).0.as_bytes());
-        if guard.tree_base.get(path).is_some_and(|b| b.sha256 == sha) {
+        if guard.base_confirmed(path) && guard.tree_base.get(path).is_some_and(|b| b.sha256 == sha) {
             return Ok(None);
         }
     }
@@ -2973,15 +2973,18 @@ static BASE_WRITE: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| 
 
 async fn flush_base(state: &SharedState) {
     let _write = BASE_WRITE.lock().await;
-    let (root, encoded) = {
+    let (root, encoded, unconfirmed) = {
         let guard = state.read().await;
         if !guard.base_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
-        (guard.root.clone(), tree::encode_base_tree(&guard.tree_base))
+        (guard.root.clone(), tree::encode_base_tree(&guard.tree_base), guard.unconfirmed_base.clone())
     };
     let written = match encoded {
-        Ok(bytes) => tokio::task::spawn_blocking(move || tree::write_base_tree_bytes(&root, &bytes))
+        Ok(bytes) => tokio::task::spawn_blocking(move || {
+            yeet_daemon::state::save_unconfirmed_base(&root, &unconfirmed)?;
+            tree::write_base_tree_bytes(&root, &bytes)
+        })
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r),
@@ -5915,8 +5918,11 @@ async fn start_bulk_sync_preview(
         guard
             .pending_bulk_sync
             .insert(request_id.clone(), direction_label.to_owned());
-        for path in confirmed_now {
-            guard.unconfirmed_base.remove(&path);
+        if !confirmed_now.is_empty() {
+            for path in confirmed_now {
+                guard.unconfirmed_base.remove(&path);
+            }
+            persist_base(&guard)?;
         }
         if !agreed.is_empty() {
             for (path, entry) in agreed {

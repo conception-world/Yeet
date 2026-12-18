@@ -918,6 +918,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unknown_changed_side_never_suggests_an_overwrite_or_delete() {
+        let entry = |c: &str| crate::tree::TreeEntry {
+            kind: ScriptKind::ModuleScript,
+            content: c.to_owned(),
+            sha256: c.to_owned(),
+        };
+        let sides = [None, Some(entry("a")), Some(entry("b")), Some(entry("c"))];
+        for studio in &sides {
+            for fs in &sides {
+                for base in &sides {
+                    for confirmed in [false, true] {
+                        let Some(e) = BulkSyncEntry::new("p".into(), studio.as_ref(), fs.as_ref(), base.as_ref(), confirmed) else {
+                            continue;
+                        };
+                        if e.changed_side == ChangedSide::Unknown {
+                            assert!(
+                                !matches!(
+                                    e.suggested_action,
+                                    Some(BulkSyncAction::KeepStudio | BulkSyncAction::KeepIde | BulkSyncAction::DeleteFromIde | BulkSyncAction::DeleteFromStudio)
+                                ),
+                                "{studio:?} {fs:?} {base:?} {confirmed} -> {:?}",
+                                e.suggested_action
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn classifies_suffixes() {
         assert_eq!(
             classify("Foo.luau"),

@@ -81,6 +81,10 @@ async fn plain_studio_edit_over_an_in_sync_file_makes_no_backup() -> Result<()> 
     let ws = Workspace::with_text(&[("src/A.luau", "return 'disk'\r\n")])?;
     let daemon = ws.start()?;
     let mut plugin = daemon.plugin().await?;
+    plugin.files.clear();
+    plugin.files.insert("src/A.luau".into(), "return 'disk'\n".into());
+    let preview = rows(&plugin.report_snapshot().await?);
+    assert!(preview.is_empty(), "{preview:?}");
     plugin.edit("src/A.luau", "return 'studio'\n").await?;
     let landed = eventually(Duration::from_secs(3), || {
         ws.read("src/A.luau").is_some_and(|t| t.contains("studio"))
@@ -237,6 +241,40 @@ async fn base_seeded_from_disk_does_not_claim_which_side_studio_changed() -> Res
     assert_eq!(preview.get("src/A.luau"), Some(&row("unknown", None)), "{preview:?}");
     assert_eq!(preview.get("src/B.luau"), Some(&row("unknown", Some("pull_to_studio"))), "{preview:?}");
     assert_eq!(preview.get("src/C.luau"), Some(&row("studio", Some("push_to_ide"))), "{preview:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base_studio_never_confirmed_stays_unconfirmed_across_a_restart() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'disk'\n"), ("src/B.luau", "return 'b'\n")])?;
+    let mut first = ws.start()?;
+    first.kill();
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.files.clear();
+    plugin.files.insert("src/A.luau".into(), "return 'studio'\n".into());
+    plugin.files.insert("src/B.luau".into(), "return 'b'\n".into());
+    let preview = rows(&plugin.report_snapshot().await?);
+    assert_eq!(preview.get("src/A.luau"), Some(&row("unknown", None)), "{preview:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn picking_studio_over_an_unconfirmed_base_keeps_a_copy_of_the_disk_side() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'uncommitted disk work'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.files.clear();
+    plugin.files.insert("src/A.luau".into(), "return 'older studio'\n".into());
+    let preview = plugin.report_snapshot().await?;
+    plugin
+        .send(json!({"type": "bulk_sync_confirm", "request_id": preview["request_id"], "resolutions": [{"path": "src/A.luau", "action": "keep_studio"}]}))
+        .await?;
+    let landed = eventually(Duration::from_secs(3), || ws.read("src/A.luau").as_deref() == Some("return 'older studio'\n")).await;
+    assert!(landed.is_some(), "keep_studio never reached disk");
+    let copies = backups_of(&ws, "src/A.luau");
+    assert_eq!(copies.len(), 1, "the unconfirmed disk side was overwritten without a backup: {copies:?}");
+    assert_eq!(copies[0].1, "return 'uncommitted disk work'\n");
     Ok(())
 }
 
