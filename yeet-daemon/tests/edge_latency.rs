@@ -44,7 +44,6 @@ async fn cold_start_with_2200_scripts_reaches_project_opened_within_2s() -> Resu
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: fixed 400ms sleep before the daemon binds"]
 async fn daemon_waits_a_fixed_400ms_before_listening_on_an_empty_project() -> Result<()> {
     let _serial = common::edge::serial();
     let ws = Workspace::with_text(&[("src/A.luau", "return 1")])?;

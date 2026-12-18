@@ -417,15 +417,6 @@ async fn main() -> Result<()> {
         tokio::spawn(sourcemap_writer(state.clone(), sourcemap_rx, sourcemap_sig));
     }
 
-    // Give the watcher's 100ms debounce + event_pump a moment to drain any
-    // events that fired during the scan/sweep window above. Without this,
-    // a plugin that auto-connects the instant the listener binds can race
-    // ahead of the in-flight events and read a still-stale `tree_fs`. The
-    // 400ms budget covers DEBOUNCE (100ms) + a couple of round-trips
-    // through event_pump for typical project sizes; on a fresh daemon
-    // start the user is rarely waiting on this.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
     let sessions: Arc<Mutex<SyncbackSessions>> = Arc::new(Mutex::new(SyncbackSessions::default()));
 
     let bind_addr = args.bind.as_deref().unwrap_or(BIND_ADDR);
