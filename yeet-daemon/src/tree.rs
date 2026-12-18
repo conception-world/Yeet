@@ -85,6 +85,12 @@ pub fn delete_base_tree(project_root: &Path) -> Result<()> {
     std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
 }
 
+pub fn quarantine_base_tree(project_root: &Path) -> Option<PathBuf> {
+    let path = base_tree_path(project_root);
+    let backup = path.with_extension("msgpack.corrupt");
+    std::fs::rename(&path, &backup).ok().map(|()| backup)
+}
+
 /// Returns `Ok(None)` if there is no stored base tree yet (first boot).
 pub fn load_base_tree(project_root: &Path) -> Result<Option<Tree>> {
     let path = base_tree_path(project_root);

@@ -913,12 +913,31 @@ async fn handle_fs_event(
                 return Ok(());
             };
 
-            let raw = std::fs::read_to_string(&abs)
-                .with_context(|| format!("read {}", abs.display()))?;
+            let raw = match std::fs::read_to_string(&abs) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    let reason = format!("{} is not valid UTF-8 and was not synced", abs.display());
+                    warn!(path = %rel, "{reason}");
+                    state.write().await.unreadable_files.insert(rel.clone(), reason.clone());
+                    broadcast_server_msg(
+                        state,
+                        bcast_tx,
+                        ServerMsg::SyncError {
+                            kind: SyncErrorKind::HandlerFailed,
+                            path: rel,
+                            reason,
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(e) => return Err(e).with_context(|| format!("read {}", abs.display())),
+            };
             let (content, meta) = normalize_from_disk(&raw);
             let sha = sha256_hex(content.as_bytes());
 
             let mut guard = state.write().await;
+            guard.unreadable_files.remove(&rel);
             let prev_hash = guard.tree_fs.get(&rel).map(|e| e.sha256.clone());
             let debug_echo = guard.debug_echo;
 
@@ -5001,6 +5020,24 @@ async fn run_plugin_session(
             },
         )
         .await?;
+        let unreadable: Vec<(String, String)> = state
+            .read()
+            .await
+            .unreadable_files
+            .iter()
+            .map(|(path, reason)| (path.clone(), reason.clone()))
+            .collect();
+        for (path, reason) in unreadable {
+            write_frame(
+                &mut writer,
+                &ServerMsg::SyncError {
+                    kind: SyncErrorKind::HandlerFailed,
+                    path,
+                    reason,
+                },
+            )
+            .await?;
+        }
         rx
     };
 

@@ -230,6 +230,7 @@ pub struct ProjectState {
     /// The writer debounces and only rewrites when the tree's shape actually
     /// changed, so a content-only edit never touches the file.
     pub sourcemap_tx: Option<mpsc::UnboundedSender<()>>,
+    pub unreadable_files: HashMap<String, String>,
 }
 
 pub type SharedState = Arc<RwLock<ProjectState>>;
@@ -285,11 +286,24 @@ impl ProjectState {
             pending_applies: HashMap::new(),
             package_remaps: Vec::new(),
             sourcemap_tx: None,
+            unreadable_files: HashMap::new(),
         };
+        let persisted = match tree::load_base_tree(root) {
+            Ok(persisted) => persisted,
+            Err(e) => {
+                let backup = tree::quarantine_base_tree(root);
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    backup = ?backup,
+                    "base tree unreadable; moved aside and rebuilding it from disk"
+                );
+                None
+            }
+        };
+        let has_base = persisted.is_some();
+        state.tree_base = persisted.unwrap_or_default();
         state.rescan_fs()?;
-        if let Some(persisted) = tree::load_base_tree(root)? {
-            state.tree_base = persisted;
-        } else {
+        if !has_base {
             // First run: trust whatever's on disk as the canonical base.
             state.tree_base.clone_from(&state.tree_fs);
             tree::save_base_tree(root, &state.tree_base)
@@ -469,6 +483,7 @@ impl ProjectState {
         self.tree_fs.clear();
         self.meta.clear();
         self.meta_attributes.clear();
+        self.unreadable_files.clear();
         // A10 (wally-1): discover honored nested `default.project.json` package
         // mounts first so `relative()` — called for every file just below — can
         // collapse each package's `$path` subtree onto the package name. The
@@ -481,17 +496,26 @@ impl ProjectState {
                 continue;
             }
             for entry in walkdir::WalkDir::new(&dir) {
-                let entry = entry.context("walkdir")?;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "rescan: skipping unreadable entry");
+                        continue;
+                    }
+                };
                 if !entry.file_type().is_file() {
                     continue;
                 }
                 let path = entry.path();
-                if is_meta_file(path) {
+                let ingested = if is_meta_file(path) {
                     // Capture the starting state so the first watcher tick
                     // that changes a meta file can diff against something.
-                    let _ = self.ingest_meta_file(path)?;
+                    self.ingest_meta_file(path).map(|_| ())
                 } else {
-                    let _ = self.ingest_fs_file(path)?;
+                    self.ingest_fs_file(path).map(|_| ())
+                };
+                if let Err(e) = ingested {
+                    self.skip_unreadable(path, &e);
                 }
             }
         }
@@ -598,6 +622,18 @@ impl ProjectState {
         );
         self.meta.insert(rel.clone(), meta);
         Ok(Some(rel))
+    }
+
+    pub fn skip_unreadable(&mut self, abs: &Path, error: &anyhow::Error) {
+        let reason = format!("{error:#}");
+        tracing::warn!(path = %abs.display(), error = %reason, "skipping unreadable file");
+        let Some(rel) = self.relative(abs) else {
+            return;
+        };
+        if let Some(base) = self.tree_base.get(&rel) {
+            self.tree_fs.insert(rel.clone(), base.clone());
+        }
+        self.unreadable_files.insert(rel, reason);
     }
 
     /// Removes the entry for `abs` from `tree_fs` + `meta`. Returns the
@@ -1016,6 +1052,30 @@ fn persist_session_id(root: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_survives_a_corrupt_base_tree_and_a_non_utf8_script() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"T","tree":{"ReplicatedStorage":{"$path":"src"}}}"#,
+        )
+        .expect("write project");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(root.join(".yeet")).expect("mkdir .yeet");
+        std::fs::write(root.join("src/Good.luau"), "return 1\n").expect("write good");
+        std::fs::write(root.join("src/Latin1.luau"), b"-- caf\xe9\n").expect("write latin1");
+        std::fs::write(root.join(".yeet/base-tree.msgpack"), b"\x00garbage").expect("write base");
+
+        let project = Project::load(&root.join("default.project.json")).expect("load project");
+        let state = ProjectState::bootstrap(root, project, false, false).expect("bootstrap");
+
+        assert!(root.join(".yeet/base-tree.msgpack.corrupt").exists());
+        assert!(state.tree_base.contains_key("src/Good.luau"));
+        assert!(!state.tree_fs.contains_key("src/Latin1.luau"));
+        assert!(state.unreadable_files.contains_key("src/Latin1.luau"));
+    }
 
     /// On Windows / macOS the on-disk mount directory may be spelled `Src/`
     /// while `default.project.json` declares `"src"` — a rename in Explorer or a

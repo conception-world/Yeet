@@ -114,7 +114,6 @@ async fn model_file_survives_when_studio_deletes_the_last_script_beside_it() -> 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: non-UTF-8 script silently ignored"]
 async fn non_utf8_file_created_while_running_is_reported_and_does_not_stall_sync() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 1")])?;
     let mut daemon = ws.start()?;

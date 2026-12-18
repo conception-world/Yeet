@@ -7,7 +7,6 @@ use common::edge::{Plugin, Workspace, eventually, metric, start_at};
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: corrupt base-tree.msgpack aborts startup"]
 async fn corrupt_base_tree_does_not_stop_the_daemon_from_starting() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 1")])?;
     ws.write(".yeet/base-tree.msgpack", b"\x00\x01garbage written by a crash");
@@ -20,7 +19,6 @@ async fn corrupt_base_tree_does_not_stop_the_daemon_from_starting() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: corrupt base-tree.msgpack aborts startup"]
 async fn truncated_base_tree_does_not_stop_the_daemon_from_starting() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 1"), ("src/B.luau", "return 2")])?;
     {
@@ -37,7 +35,6 @@ async fn truncated_base_tree_does_not_stop_the_daemon_from_starting() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: one non-UTF-8 script aborts startup"]
 async fn a_non_utf8_script_on_disk_does_not_stop_the_daemon_from_starting() -> Result<()> {
     let ws = Workspace::new(&[
         ("src/Good.luau", b"return 'ok'"),
