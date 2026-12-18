@@ -135,17 +135,16 @@ const WS_IDLE_TIMEOUT_SECS: u64 = 600;
 /// timer on a per-second tick.
 const WS_IDLE_CHECK_SECS: u64 = 30;
 /// A4 apply-ACK: how long a Studio-direction push (recorded in
-/// `pending_applies`) may wait for the plugin's `FileApplied` before the
-/// old-plugin timeout fallback advances `tree_base`/`tree_studio` anyway. A
-/// current plugin ACKs within a round-trip (milliseconds on loopback), so this
-/// only ever fires for a pre-A4 plugin that never learned to ACK, or a genuinely
-/// lost frame — in which case restoring the legacy "advance on broadcast"
-/// behaviour after a delay is safer than wedging the path forever.
+/// `pending_applies`) may wait for the plugin's `FileApplied` before
+/// `sweep_pending_applies` re-pushes it (up to `MAX_APPLY_ATTEMPTS`, then a
+/// `SyncError`). `tree_base` never advances without a real ACK.
 const APPLY_ACK_TIMEOUT_SECS: u64 = 8;
 /// How often `run_plugin_session` sweeps `pending_applies` for entries past
 /// `APPLY_ACK_TIMEOUT_SECS`. Kept short (relative to the idle check) so the
 /// fallback latency for an old plugin is bounded to a few seconds.
 const APPLY_SWEEP_CHECK_SECS: u64 = 2;
+const NAK_RETRY_SECS: u64 = 1;
+const MAX_APPLY_ATTEMPTS: u32 = 3;
 /// Minimum plugin/extension `Hello { version }` value the daemon will accept.
 /// Compared via `semver::Version`, NOT lexicographically.
 ///
@@ -1757,14 +1756,9 @@ async fn write_to_fs(
         // sides" base optimistically; `handle_file_applied` advances it once the
         // plugin reports success. tree_base is left untouched, so nothing to
         // persist yet.
-        guard.pending_applies.insert(
-            path.to_owned(),
-            PendingApply {
-                sha256: sha.clone(),
-                entry: Some(entry),
-                since: std::time::Instant::now(),
-            },
-        );
+        guard
+            .pending_applies
+            .insert(path.to_owned(), PendingApply::new(Some(entry), false));
         guard.meta.entry(path.to_owned()).or_insert(meta);
     } else {
         // Pure FS apply: the merge chose to write Studio's side to disk, so
@@ -1875,14 +1869,9 @@ async fn delete_from_fs(
         // ACK before tree_base/tree_studio drop the path. Record a pending
         // delete rather than advancing base past an unconfirmed Studio removal.
         // tree_base is untouched here, so no persist yet.
-        guard.pending_applies.insert(
-            path.to_owned(),
-            PendingApply {
-                sha256: String::new(),
-                entry: None,
-                since: std::time::Instant::now(),
-            },
-        );
+        guard
+            .pending_applies
+            .insert(path.to_owned(), PendingApply::new(None, false));
     } else {
         // Pure FS delete: Studio has already dropped the instance, so base can
         // drop the path now.
@@ -2297,14 +2286,9 @@ async fn push_to_studio(
     // side, Studio never receives the content while the daemon already believes
     // it synced. `tree_fs` already holds `content` (that is why we are pushing),
     // so the fs side needs no change.
-    guard.pending_applies.insert(
-        path.to_owned(),
-        PendingApply {
-            sha256: sha.clone(),
-            entry: Some(entry),
-            since: std::time::Instant::now(),
-        },
-    );
+    guard
+        .pending_applies
+        .insert(path.to_owned(), PendingApply::new(Some(entry), !existed));
     let receivers = bcast_tx.receiver_count();
     let project_root = guard.root.clone();
     let session_id = guard.session_id.clone();
@@ -2383,14 +2367,9 @@ async fn delete_on_studio(
     // delete sentinel), or the old-plugin timeout fallback fires. Removing
     // tree_base now would let the daemon believe Studio deleted the instance
     // when `withRecording` actually failed and it still exists.
-    guard.pending_applies.insert(
-        path.to_owned(),
-        PendingApply {
-            sha256: String::new(),
-            entry: None,
-            since: std::time::Instant::now(),
-        },
-    );
+    guard
+        .pending_applies
+        .insert(path.to_owned(), PendingApply::new(None, false));
     // B5: drop the orphaned per-path attribute map now (mirrors
     // `delete_from_fs`). This one piece is cleared eagerly — a stale attr map
     // re-attached to an instance that later reused the path is worse than
@@ -2478,92 +2457,97 @@ async fn handle_file_applied(
     Ok(())
 }
 
-/// A4/M14 apply-NAK: the plugin could NOT apply a Studio-direction push
-/// (`TryBeginRecording` returned nil — user dragging a handle / another
-/// recording open — or the target instance could not be resolved). Drop the
-/// pending apply WITHOUT advancing `tree_base`, so the divergence stays real and
-/// the next reconcile re-detects it, and surface a `SyncError` so the failure is
-/// visible instead of silently swallowed (`swallow-1`). Because base stays put,
-/// a later user edit from Studio's still-old content raises a conflict rather
-/// than cascading into an overwrite of disk content that never reached Studio.
 async fn handle_file_apply_failed(
     state: &SharedState,
     path: String,
     reason: String,
     bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
 ) -> Result<()> {
-    let had_pending = {
+    let gave_up = {
         let mut guard = state.write().await;
-        guard.pending_applies.remove(&path).is_some()
+        let Some(pending) = guard.pending_applies.get_mut(&path) else {
+            trace!(path = %path, "FileApplyFailed with no pending apply; ignoring");
+            return Ok(());
+        };
+        if pending.attempts >= MAX_APPLY_ATTEMPTS {
+            guard.pending_applies.remove(&path);
+            true
+        } else {
+            pending.nak = true;
+            pending.since = std::time::Instant::now();
+            false
+        }
     };
-    if !had_pending {
-        trace!(path = %path, "FileApplyFailed with no pending apply; ignoring");
-        return Ok(());
+    warn!(path = %path, reason = %reason, gave_up, "plugin could not apply Studio change");
+    if gave_up {
+        report_apply_given_up(state, bcast_tx, path, format!("Studio could not apply the change: {reason}")).await;
     }
-    warn!(
-        path = %path,
-        reason = %reason,
-        "plugin could not apply Studio change; leaving tree_base unadvanced so the divergence re-detects"
-    );
+    Ok(())
+}
+
+async fn sweep_pending_applies(
+    state: &SharedState,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+) -> Result<()> {
+    let now = std::time::Instant::now();
+    let mut resend: Vec<ServerMsg> = Vec::new();
+    let mut given_up: Vec<String> = Vec::new();
+    {
+        let mut guard = state.write().await;
+        for (path, pending) in guard.pending_applies.iter_mut() {
+            let wait = if pending.nak {
+                Duration::from_secs(NAK_RETRY_SECS)
+            } else {
+                Duration::from_secs(APPLY_ACK_TIMEOUT_SECS)
+            };
+            if now.duration_since(pending.since) < wait {
+                continue;
+            }
+            if pending.attempts >= MAX_APPLY_ATTEMPTS {
+                given_up.push(path.clone());
+                continue;
+            }
+            pending.attempts += 1;
+            pending.nak = false;
+            pending.since = now;
+            resend.push(pending.frame(path));
+        }
+        for path in &given_up {
+            guard.pending_applies.remove(path);
+        }
+    }
+    for frame in resend {
+        broadcast_server_msg(state, bcast_tx, frame).await;
+    }
+    for path in given_up {
+        report_apply_given_up(
+            state,
+            bcast_tx,
+            path,
+            format!("Studio did not confirm the change after {MAX_APPLY_ATTEMPTS} attempts"),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+async fn report_apply_given_up(
+    state: &SharedState,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+    path: String,
+    reason: String,
+) {
+    warn!(path = %path, reason = %reason, "giving up on a Studio apply; tree_base left unadvanced");
     broadcast_server_msg(
         state,
         bcast_tx,
         ServerMsg::SyncError {
             kind: SyncErrorKind::HandlerFailed,
             path,
-            reason: format!("Studio could not apply the change: {reason}"),
+            reason,
         },
     )
     .await;
-    Ok(())
-}
-
-/// A4/M14 old-plugin timeout fallback. A current plugin ACKs a Studio-direction
-/// push within a round-trip, so `pending_applies` normally drains via
-/// `handle_file_applied`. But a pre-A4 plugin never sends `FileApplied`, and a
-/// frame can be lost — either would wedge the path forever (`tree_base` frozen,
-/// spurious conflicts on the next edit). So once an entry is older than
-/// `APPLY_ACK_TIMEOUT_SECS`, advance the trees anyway, restoring the legacy
-/// "advance on broadcast" behaviour for that path. A current plugin never
-/// reaches this branch; it is the documented escape hatch, not the happy path.
-async fn sweep_pending_applies(state: &SharedState) -> Result<()> {
-    let timeout = std::time::Duration::from_secs(APPLY_ACK_TIMEOUT_SECS);
-    let mut guard = state.write().await;
-    if guard.pending_applies.is_empty() {
-        return Ok(());
-    }
-    let now = std::time::Instant::now();
-    let expired: Vec<String> = guard
-        .pending_applies
-        .iter()
-        .filter(|(_, p)| now.duration_since(p.since) >= timeout)
-        .map(|(k, _)| k.clone())
-        .collect();
-    if expired.is_empty() {
-        return Ok(());
-    }
-    for path in &expired {
-        let Some(pending) = guard.pending_applies.remove(path) else {
-            continue;
-        };
-        match pending.entry {
-            Some(e) => {
-                guard.tree_studio.insert(path.clone(), e.clone());
-                guard.tree_base.insert(path.clone(), e);
-            }
-            None => {
-                guard.tree_studio.remove(path);
-                guard.tree_base.remove(path);
-            }
-        }
-        warn!(
-            path = %path,
-            timeout_secs = APPLY_ACK_TIMEOUT_SECS,
-            "apply-ACK timeout: advancing tree_base without confirmation (old plugin or lost FileApplied)"
-        );
-    }
-    persist_base(&guard)?;
-    Ok(())
 }
 
 async fn record_conflict(
@@ -5228,7 +5212,7 @@ async fn run_plugin_session(
                 // Studio-direction push within a round-trip, so this normally
                 // finds nothing; it only fires for a pre-A4 plugin that never
                 // sends FileApplied, or a genuinely lost ACK.
-                if let Err(e) = sweep_pending_applies(&state).await {
+                if let Err(e) = sweep_pending_applies(&state, &bcast_tx).await {
                     warn!(%peer, error = ?e, "sweep_pending_applies failed");
                 }
             }
@@ -5990,8 +5974,8 @@ async fn dispatch_client_frame(
             handle_file_applied(state, path, sha256, bcast_tx).await
         }
         ClientMsg::FileApplyFailed { path, reason } => {
-            // A4/M14 apply-NAK: Studio could not apply. Drop the pending apply
-            // (base stays put) and surface the failure instead of swallowing it.
+            // A4/M14 apply-NAK: Studio could not apply. Base stays put; the push
+            // is retried, and a SyncError surfaces once retries run out.
             handle_file_apply_failed(state, path, reason, bcast_tx).await
         }
         ClientMsg::Shutdown {} => {
@@ -9102,7 +9086,8 @@ mod apply_ack_tests {
 
     use super::{
         delete_on_studio, handle_file_applied, handle_file_apply_failed, handle_studio_changed,
-        push_to_studio, sweep_pending_applies, APPLY_ACK_TIMEOUT_SECS,
+        push_to_studio, sweep_pending_applies, APPLY_ACK_TIMEOUT_SECS, MAX_APPLY_ATTEMPTS,
+        NAK_RETRY_SECS,
     };
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -9251,15 +9236,53 @@ mod apply_ack_tests {
         assert!(!env.state.read().await.pending_applies.contains_key(path));
     }
 
-    // ─── A4: a NAK must NOT advance base, and must surface the failure ────
+    // ─── A4: a NAK must NOT advance base; it re-pushes, then surfaces ─────
+
+    fn age(env_state: &mut yeet_daemon::state::ProjectState, path: &str, secs: u64) {
+        let pending = env_state.pending_applies.get_mut(path).expect("pending");
+        pending.since = Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .expect("clock underflow");
+    }
+
+    fn resent(msgs: &[ServerMsg], path: &str) -> usize {
+        msgs.iter()
+            .filter(|m| matches!(m, ServerMsg::FileChanged { path: p, .. } if p == path))
+            .count()
+    }
+
+    fn surfaced(msgs: &[ServerMsg], path: &str) -> bool {
+        msgs.iter().any(|m| {
+            matches!(m, ServerMsg::SyncError { kind: SyncErrorKind::HandlerFailed, path: p, .. }
+                if p == path)
+        })
+    }
 
     #[tokio::test]
-    async fn apply_failed_leaves_base_unadvanced_and_surfaces_error() {
+    async fn apply_failed_retries_then_surfaces_error_without_advancing_base() {
         let path = "src/Foo.luau";
         let env = make_env(&[(path, "old")]).await;
         push(&env, path, "new").await;
-
         let mut rx = env.bcast_tx.subscribe();
+
+        for attempt in 1..MAX_APPLY_ATTEMPTS {
+            handle_file_apply_failed(
+                &env.state,
+                path.to_owned(),
+                "TryBeginRecording returned nil".to_owned(),
+                &env.bcast_tx,
+            )
+            .await
+            .expect("nak");
+            assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
+            assert_eq!(studio_of(&env, path).await.as_deref(), Some("old"));
+            age(&mut *env.state.write().await, path, NAK_RETRY_SECS);
+            sweep_pending_applies(&env.state, &env.bcast_tx).await.expect("sweep");
+            let msgs = drain(&mut rx).await;
+            assert_eq!(resent(&msgs, path), 1, "NAK {attempt} must re-push once; got {msgs:?}");
+            assert!(!surfaced(&msgs, path), "no SyncError while retries remain");
+        }
+
         handle_file_apply_failed(
             &env.state,
             path.to_owned(),
@@ -9267,44 +9290,34 @@ mod apply_ack_tests {
             &env.bcast_tx,
         )
         .await
-        .expect("nak");
-
-        // Base stayed at the old content (no silent advance); the divergence is
-        // still real and will re-detect on the next reconcile.
+        .expect("last nak");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
-        assert_eq!(studio_of(&env, path).await.as_deref(), Some("old"));
         assert!(!env.state.read().await.pending_applies.contains_key(path));
-
-        // The failure is surfaced, not swallowed.
         let msgs = drain(&mut rx).await;
-        let surfaced = msgs.iter().any(|m| {
-            matches!(m, ServerMsg::SyncError { kind: SyncErrorKind::HandlerFailed, path: p, .. }
-                if p == path)
-        });
-        assert!(surfaced, "NAK must broadcast a SyncError; got {msgs:?}");
+        assert!(surfaced(&msgs, path), "the last NAK must broadcast a SyncError; got {msgs:?}");
     }
 
-    // ─── A4: old-plugin timeout fallback advances base without an ACK ─────
+    // ─── A4: an unanswered push is re-pushed, never advanced blindly ─────
 
     #[tokio::test]
-    async fn timeout_fallback_advances_base_for_old_plugin() {
+    async fn timeout_repushes_then_gives_up_without_advancing_base() {
         let path = "src/Foo.luau";
         let env = make_env(&[(path, "old")]).await;
         push(&env, path, "new").await;
+        let mut rx = env.bcast_tx.subscribe();
 
-        // Age the pending entry past the ACK timeout to simulate a pre-A4
-        // plugin that applied the change but never learned to ACK.
-        {
-            let mut g = env.state.write().await;
-            let pending = g.pending_applies.get_mut(path).expect("pending");
-            pending.since = Instant::now()
-                .checked_sub(Duration::from_secs(APPLY_ACK_TIMEOUT_SECS + 5))
-                .expect("clock underflow");
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            age(&mut *env.state.write().await, path, APPLY_ACK_TIMEOUT_SECS + 1);
+            sweep_pending_applies(&env.state, &env.bcast_tx).await.expect("sweep");
+            assert_eq!(resent(&drain(&mut rx).await, path), 1);
+            assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
         }
-        sweep_pending_applies(&env.state).await.expect("sweep");
-
-        assert_eq!(base_of(&env, path).await.as_deref(), Some("new"));
-        assert_eq!(studio_of(&env, path).await.as_deref(), Some("new"));
+        age(&mut *env.state.write().await, path, APPLY_ACK_TIMEOUT_SECS + 1);
+        sweep_pending_applies(&env.state, &env.bcast_tx).await.expect("sweep");
+        let msgs = drain(&mut rx).await;
+        assert!(surfaced(&msgs, path), "giving up must broadcast a SyncError; got {msgs:?}");
+        assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
+        assert_eq!(studio_of(&env, path).await.as_deref(), Some("old"));
         assert!(!env.state.read().await.pending_applies.contains_key(path));
     }
 
@@ -9316,7 +9329,7 @@ mod apply_ack_tests {
 
         // A just-recorded pending is well inside the timeout — the sweep must
         // not touch it (that would defeat the whole point of waiting for ACK).
-        sweep_pending_applies(&env.state).await.expect("sweep");
+        sweep_pending_applies(&env.state, &env.bcast_tx).await.expect("sweep");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
         assert!(env.state.read().await.pending_applies.contains_key(path));
     }

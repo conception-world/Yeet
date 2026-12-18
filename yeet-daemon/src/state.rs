@@ -52,12 +52,42 @@ pub struct PendingApply {
     /// `None` means the pending op is a delete — confirmation removes the path
     /// from both trees instead.
     pub entry: Option<TreeEntry>,
-    /// When the change was first broadcast. Drives the old-plugin timeout
-    /// fallback: a plugin that never learned to send `FileApplied` would
-    /// otherwise stall the path forever, so after `APPLY_ACK_TIMEOUT_SECS` the
-    /// daemon advances the trees anyway (restoring the legacy behaviour) rather
-    /// than leaving Studio and disk wedged.
+    /// When the change was last sent (or NAKed); drives the re-push in
+    /// `sweep_pending_applies`.
     pub since: Instant,
+    pub created: bool,
+    pub attempts: u32,
+    pub nak: bool,
+}
+
+impl PendingApply {
+    pub fn new(entry: Option<TreeEntry>, created: bool) -> Self {
+        Self {
+            sha256: entry.as_ref().map(|e| e.sha256.clone()).unwrap_or_default(),
+            entry,
+            since: Instant::now(),
+            created,
+            attempts: 1,
+            nak: false,
+        }
+    }
+
+    pub fn frame(&self, path: &str) -> ServerMsg {
+        match &self.entry {
+            None => ServerMsg::FileDeleted { path: path.to_owned() },
+            Some(e) if self.created => ServerMsg::FileCreated {
+                path: path.to_owned(),
+                kind: e.kind,
+                content: e.content.clone(),
+                sha256: e.sha256.clone(),
+            },
+            Some(e) => ServerMsg::FileChanged {
+                path: path.to_owned(),
+                content: e.content.clone(),
+                sha256: e.sha256.clone(),
+            },
+        }
+    }
 }
 
 /// How the file encoded line endings on disk. We canonicalize to LF internally;
