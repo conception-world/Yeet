@@ -254,6 +254,7 @@ pub struct ProjectState {
     /// `FileRenamed` supersedes the optimistic push) and on a fresh plugin
     /// handshake while no other plugin is attached (it re-syncs the whole tree).
     pub pending_applies: HashMap<String, PendingApply>,
+    pub unconfirmed_base: HashSet<String>,
     /// Honored nested `default.project.json` package mounts (A10 `wally-1`).
     /// Rebuilt from disk on every `rescan_fs`. Empty for projects without Wally
     /// packages, in which case `relative`/`fs_rel_for` are exact identities and
@@ -306,6 +307,7 @@ impl ProjectState {
             tree_studio: Tree::new(),
             tree_fs: Tree::new(),
             tree_base: Tree::new(),
+            unconfirmed_base: HashSet::new(),
             meta: HashMap::new(),
             pending_conflicts: HashMap::new(),
             debug_echo,
@@ -349,6 +351,7 @@ impl ProjectState {
         if !has_base {
             // First run: trust whatever's on disk as the canonical base.
             state.tree_base.clone_from(&state.tree_fs);
+            state.unconfirmed_base = state.tree_base.keys().cloned().collect();
             tree::save_base_tree(root, &state.tree_base)
                 .context("initial base-tree write")?;
         }

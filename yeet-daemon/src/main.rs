@@ -2725,6 +2725,7 @@ async fn handle_file_applied(
     // drop the path for a confirmed delete), then persist the base tree.
     let entry = pending.entry.clone();
     guard.pending_applies.remove(&path);
+    guard.unconfirmed_base.remove(&path);
     let disk_moved_on =
         guard.tree_fs.get(&path).map(|e| e.sha256.as_str()) != entry.as_ref().map(|e| e.sha256.as_str());
     match entry {
@@ -5809,11 +5810,18 @@ async fn start_bulk_sync_preview(
         let mut count_ide_only = 0usize;
         let mut count_in_sync = 0usize;
         let mut agreed: Vec<(String, TreeEntry)> = Vec::new();
+        let studio_empty = guard.tree_studio.is_empty();
+        let mut confirmed_now: Vec<String> = Vec::new();
         for path in &paths {
             let studio = guard.tree_studio.get(*path);
             let fs = guard.tree_fs.get(*path);
             let base = guard.tree_base.get(*path);
-            match BulkSyncEntry::new((*path).clone(), studio, fs, base) {
+            let studio_holds_base = studio.zip(base).is_some_and(|(s, b)| s.sha256 == b.sha256);
+            if studio_holds_base && guard.unconfirmed_base.contains(*path) {
+                confirmed_now.push((*path).clone());
+            }
+            let base_confirmed = !studio_empty && (studio_holds_base || !guard.unconfirmed_base.contains(*path));
+            match BulkSyncEntry::new((*path).clone(), studio, fs, base, base_confirmed) {
                 Some(entry) => {
                     match entry.status {
                         BulkSyncEntryStatus::Modified => count_modified += 1,
@@ -5847,9 +5855,13 @@ async fn start_bulk_sync_preview(
         guard
             .pending_bulk_sync
             .insert(request_id.clone(), direction_label.to_owned());
+        for path in confirmed_now {
+            guard.unconfirmed_base.remove(&path);
+        }
         if !agreed.is_empty() {
             for (path, entry) in agreed {
                 guard.pending_applies.remove(&path);
+                guard.unconfirmed_base.remove(&path);
                 guard.tree_base.insert(path, entry);
             }
             persist_base(&guard)?;
@@ -7565,6 +7577,7 @@ mod bulk_tests {
             let mut guard = env.state.write().await;
             guard.tree_studio.clear();
             guard.tree_base.clear();
+            guard.unconfirmed_base.clear();
             for (path, base, studio) in [
                 ("src/DiskEdit.luau", Some("a"), Some("a")),
                 ("src/StudioEdit.luau", Some("a"), Some("studio")),

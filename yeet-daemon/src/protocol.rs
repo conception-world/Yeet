@@ -339,6 +339,7 @@ impl BulkSyncEntry {
         studio: Option<&crate::tree::TreeEntry>,
         fs: Option<&crate::tree::TreeEntry>,
         base: Option<&crate::tree::TreeEntry>,
+        base_confirmed: bool,
     ) -> Option<Self> {
         let (studio_sha, fs_sha, base_sha) = (
             studio.map(|e| e.sha256.as_str()),
@@ -348,6 +349,15 @@ impl BulkSyncEntry {
         let (status, changed_side, suggested_action) = match (studio_sha, fs_sha) {
             (None, None) => return None,
             (Some(s), Some(f)) if s == f => return None,
+            (Some(_), Some(_)) if base_sha.is_some() && !base_confirmed => {
+                (BulkSyncEntryStatus::Modified, ChangedSide::Unknown, None)
+            }
+            (Some(_), None) if base_sha.is_some() && !base_confirmed => {
+                (BulkSyncEntryStatus::StudioOnly, ChangedSide::Unknown, Some(BulkSyncAction::PushToIde))
+            }
+            (None, Some(_)) if base_sha.is_some() && !base_confirmed => {
+                (BulkSyncEntryStatus::IdeOnly, ChangedSide::Unknown, Some(BulkSyncAction::PullToStudio))
+            }
             (Some(s), Some(f)) => match base_sha {
                 None => (BulkSyncEntryStatus::Modified, ChangedSide::Unknown, None),
                 Some(b) if b == s => (BulkSyncEntryStatus::Modified, ChangedSide::Disk, Some(BulkSyncAction::KeepIde)),

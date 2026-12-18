@@ -1,10 +1,12 @@
 mod common;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
 use common::edge::{Workspace, eventually};
+use serde_json::Value;
 
 fn backups_of(ws: &Workspace, rel: &str) -> Vec<(PathBuf, String)> {
     let root = ws.abs(".yeet/backup");
@@ -122,5 +124,69 @@ async fn an_existing_yeet_gitignore_is_left_alone() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 1\n"), (".yeet/.gitignore", "auth-token\n")])?;
     let _daemon = ws.start()?;
     assert_eq!(ws.read(".yeet/.gitignore").as_deref(), Some("auth-token\n"));
+    Ok(())
+}
+
+fn rows(preview: &Value) -> HashMap<String, (String, Option<String>)> {
+    preview["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            (
+                e["path"].as_str().unwrap_or_default().to_owned(),
+                (
+                    e["changed_side"].as_str().unwrap_or_default().to_owned(),
+                    e["suggested_action"].as_str().map(str::to_owned),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn row(side: &str, action: Option<&str>) -> (String, Option<String>) {
+    (side.to_owned(), action.map(str::to_owned))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_studio_after_a_cold_boot_is_missing_the_files_not_deleting_them() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'a'\n"), ("src/B.luau", "return 'b'\n")])?;
+    let mut first = ws.start()?;
+    first.plugin().await?.close().await;
+    first.kill();
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.files.clear();
+    let preview = rows(&plugin.report_snapshot().await?);
+    assert_eq!(preview.get("src/A.luau"), Some(&row("unknown", Some("pull_to_studio"))), "{preview:?}");
+    assert_eq!(preview.get("src/B.luau"), Some(&row("unknown", Some("pull_to_studio"))), "{preview:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn base_seeded_from_disk_does_not_claim_which_side_studio_changed() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'disk'\n"), ("src/B.luau", "return 'b'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.files.clear();
+    plugin.files.insert("src/A.luau".into(), "return 'studio'\n".into());
+    plugin.files.insert("src/C.luau".into(), "return 'c'\n".into());
+    let preview = rows(&plugin.report_snapshot().await?);
+    assert_eq!(preview.get("src/A.luau"), Some(&row("unknown", None)), "{preview:?}");
+    assert_eq!(preview.get("src/B.luau"), Some(&row("unknown", Some("pull_to_studio"))), "{preview:?}");
+    assert_eq!(preview.get("src/C.luau"), Some(&row("studio", Some("push_to_ide"))), "{preview:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_studio_once_held_and_then_lost_is_still_reported_as_changed_in_studio() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'a'\n"), ("src/B.luau", "return 'b'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    let first = rows(&plugin.report_snapshot().await?);
+    assert!(first.is_empty(), "{first:?}");
+    plugin.files.remove("src/A.luau");
+    let preview = rows(&plugin.report_snapshot().await?);
+    assert_eq!(preview.get("src/A.luau"), Some(&row("studio", None)), "{preview:?}");
     Ok(())
 }
