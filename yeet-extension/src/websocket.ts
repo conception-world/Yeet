@@ -37,10 +37,15 @@ export interface BulkSyncFromIdeRequest {
 	readonly type: "bulk_sync_from_ide_request";
 }
 
+export interface ShutdownRequest {
+	readonly type: "shutdown";
+}
+
 export type OutboundFrame =
 	| PickFolderResponse
 	| BulkSyncFromStudioRequest
-	| BulkSyncFromIdeRequest;
+	| BulkSyncFromIdeRequest
+	| ShutdownRequest;
 
 // EventEmitter typings: declare the channel-specific events so callers get
 // completion + parameter types. This is the standard `interface ... extends`
@@ -183,6 +188,10 @@ export class YeetControlChannel extends EventEmitter {
 	/// for every caller — so a dropped control command (bulk sync
 	/// request, pick-folder response, ...) is never invisible just
 	/// because the daemon happened to be unreachable at that moment.
+	isOpen(): boolean {
+		return this.socket?.readyState === WebSocket.OPEN;
+	}
+
 	send(msg: OutboundFrame): boolean {
 		const sock = this.socket;
 		if (sock === undefined || sock.readyState !== WebSocket.OPEN) {

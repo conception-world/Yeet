@@ -14,6 +14,7 @@ import { type OutboundFrame, YeetControlChannel } from "./websocket";
 // value to name in diagnostics about the window itself.
 const DAEMON_PORT = 34872;
 const KILL_GRACE_MS = 2000;
+const SHUTDOWN_GRACE_MS = 3000;
 // Daemon version this extension build was tested against. Bumped in
 // lockstep with `package.json:version` and the daemon's
 // `CARGO_PKG_VERSION`. The bundled daemon at `bin/<os>-<arch>/` is
@@ -862,6 +863,10 @@ async function killDaemon(timeoutMs: number): Promise<void> {
 	// about to delete or move. The breadcrumb has no value once the
 	// daemon is going away.
 	stopAutoPairing();
+	const child = daemon;
+	if (child !== undefined && channel?.isOpen() === true && channel.send({ type: "shutdown" })) {
+		await waitForExit(child, SHUTDOWN_GRACE_MS);
+	}
 	if (channel !== undefined) {
 		channel.dispose();
 		channel = undefined;
@@ -874,12 +879,15 @@ async function killDaemon(timeoutMs: number): Promise<void> {
 	// window, so a remembered value would point the next channel at the wrong
 	// place.
 	daemonPort = undefined;
-	const child = daemon;
 	if (!child) {
 		// Nothing of ours to kill. This is the normal path when we attached to
 		// a daemon another window spawned: disposing our channel above detaches
 		// us, and the daemon keeps serving whoever else is still using it.
 		// Killing it here would tear sync out from under them.
+		return;
+	}
+	if (child.exitCode !== null || child.signalCode !== null) {
+		daemon = undefined;
 		return;
 	}
 	child.kill("SIGTERM");
@@ -958,6 +966,10 @@ async function resolveProjectRoot(): Promise<string | undefined> {
 
 function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
 	return new Promise((resolve) => {
+		if (child.exitCode !== null || child.signalCode !== null) {
+			resolve(true);
+			return;
+		}
 		const timer = setTimeout(() => {
 			resolve(false);
 		}, timeoutMs);
