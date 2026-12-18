@@ -9,7 +9,6 @@ use serde_json::json;
 const SETTLE: Duration = Duration::from_millis(1500);
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: write_to_fs overwrites a disk edit the watcher has not seen yet"]
 async fn disk_edit_racing_a_plugin_edit_inside_the_debounce_window_is_never_silently_overwritten() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "local x = 0\nreturn x\n")])?;
     let daemon = ws.start()?;

@@ -1679,9 +1679,37 @@ async fn write_to_fs(
     let abs = resolve_inside(&guard.root, &fs_rel)
         .with_context(|| format!("refusing to write unsafe path {path}"))?;
     let meta = guard.meta_for(path);
-    let encoded = match std::fs::read_to_string(&abs) {
-        Ok(previous) => encode_preserving_line_endings(&previous, &content, meta),
-        Err(_) => encode_for_disk(&content, meta),
+    let sha = sha256_hex(content.as_bytes());
+    let previous = match std::fs::read_to_string(&abs) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e).with_context(|| format!("read {} before overwriting it", abs.display()));
+        }
+    };
+    // AVISO: keep this re-check right before the write; tree_fs lags the watcher and skipping it overwrites unseen disk edits.
+    if let Some(raw) = &previous {
+        let (disk_content, disk_meta) = normalize_from_disk(raw);
+        let disk_sha = sha256_hex(disk_content.as_bytes());
+        let known = guard.tree_fs.get(path).map(|e| e.sha256.as_str());
+        if known != Some(disk_sha.as_str()) && disk_sha != sha {
+            warn!(path = %path, "disk changed before the watcher reported it; merging instead of overwriting");
+            guard.tree_fs.insert(
+                path.to_owned(),
+                TreeEntry {
+                    kind,
+                    content: disk_content,
+                    sha256: disk_sha,
+                },
+            );
+            guard.meta.insert(path.to_owned(), disk_meta);
+            drop(guard);
+            return Box::pin(reconcile_path(state, path, bcast_tx)).await;
+        }
+    }
+    let encoded = match &previous {
+        Some(raw) => encode_preserving_line_endings(raw, &content, meta),
+        None => encode_for_disk(&content, meta),
     };
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent)
@@ -1689,7 +1717,6 @@ async fn write_to_fs(
     }
     atomic_write(&abs, encoded.as_bytes())
         .with_context(|| format!("write {}", abs.display()))?;
-    let sha = sha256_hex(content.as_bytes());
     let sha_before = guard.tree_fs.get(path).map(|e| e.sha256.clone());
     let entry = TreeEntry {
         kind,
