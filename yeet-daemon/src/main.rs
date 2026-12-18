@@ -5315,8 +5315,9 @@ async fn run_plugin_session(
         (session, delivered, rx)
     };
 
+    let evict = state.read().await.eviction_signal(&session).unwrap_or_default();
     let result = plugin_session_loop(
-        &state, &sessions, &bcast_tx, peer, &mut writer, &mut reader, &session, &delivered, &mut outbox_rx,
+        &state, &sessions, &bcast_tx, peer, &mut writer, &mut reader, &session, &delivered, &mut outbox_rx, &evict,
     )
     .await;
     state.write().await.detach_plugin_session(&session);
@@ -5353,6 +5354,7 @@ async fn plugin_session_loop(
     session: &str,
     delivered: &std::sync::atomic::AtomicU64,
     outbox_rx: &mut tokio::sync::watch::Receiver<u64>,
+    evict: &tokio::sync::Notify,
 ) -> Result<()> {
     let state = state.clone();
     let idle_timeout = std::time::Duration::from_secs(WS_IDLE_TIMEOUT_SECS);
@@ -5382,18 +5384,24 @@ async fn plugin_session_loop(
                     .read()
                     .await
                     .frames_after(delivered.load(std::sync::atomic::Ordering::Acquire), session);
-                let mut failed = false;
-                for frame in frames {
-                    if let Err(e) = write_frame(writer, &frame).await {
-                        warn!(%peer, error = ?e, "send failed; dropping client");
-                        failed = true;
-                        break;
-                    }
-                }
-                if failed {
+                let sent = tokio::select! {
+                    sent = async {
+                        for frame in frames {
+                            write_frame(writer, &frame).await?;
+                        }
+                        anyhow::Ok(())
+                    } => sent,
+                    () = evict.notified() => Err(anyhow::anyhow!("plugin fell too far behind the outbox")),
+                };
+                if let Err(e) = sent {
+                    warn!(%peer, error = ?e, "send failed; dropping client");
                     break;
                 }
                 delivered.store(last, std::sync::atomic::Ordering::Release);
+            },
+            () = evict.notified() => {
+                warn!(%peer, "plugin fell too far behind the outbox; closing so it re-bootstraps");
+                break;
             },
             incoming = reader.next() => match incoming {
                 None | Some(Ok(Message::Close(_))) => break,

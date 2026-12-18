@@ -16,6 +16,7 @@ use crate::tree::{self, Tree, TreeEntry};
 const SESSION_FILE: &str = ".yeet/session.json";
 
 const MAX_PENDING_DELTAS: usize = 1000;
+const MAX_ATTACHED_LAG: usize = 10_000;
 
 pub static SCANNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -30,6 +31,7 @@ pub struct Delta {
 pub struct PluginCursor {
     pub delivered: Arc<AtomicU64>,
     pub attached: bool,
+    pub evict: Arc<tokio::sync::Notify>,
 }
 
 /// A `tree_fs` entry that just disappeared from the watcher's point of
@@ -380,17 +382,20 @@ impl ProjectState {
             if self.outbox.len() <= MAX_PENDING_DELTAS {
                 return;
             }
+            let attached_too = self.outbox.len() > MAX_ATTACHED_LAG;
             let Some(victim) = self
                 .plugin_sessions
                 .iter()
-                .filter(|(_, c)| !c.attached)
-                .min_by_key(|(_, c)| c.delivered.load(Ordering::Acquire))
+                .filter(|(_, c)| attached_too || !c.attached)
+                .min_by_key(|(_, c)| (c.attached, c.delivered.load(Ordering::Acquire)))
                 .map(|(id, _)| id.clone())
             else {
                 return;
             };
-            tracing::info!(session = %victim, "detached plugin session fell too far behind; it will re-bootstrap");
-            self.plugin_sessions.remove(&victim);
+            tracing::info!(session = %victim, "plugin session fell too far behind; it will re-bootstrap");
+            if let Some(cursor) = self.plugin_sessions.remove(&victim) {
+                cursor.evict.notify_one();
+            }
         }
     }
 
@@ -405,6 +410,7 @@ impl ProjectState {
             PluginCursor {
                 delivered: delivered.clone(),
                 attached: true,
+                evict: Arc::new(tokio::sync::Notify::new()),
             },
         );
         (id, delivered)
@@ -414,6 +420,10 @@ impl ProjectState {
         let cursor = self.plugin_sessions.get_mut(id)?;
         cursor.attached = true;
         Some(cursor.delivered.clone())
+    }
+
+    pub fn eviction_signal(&self, id: &str) -> Option<Arc<tokio::sync::Notify>> {
+        self.plugin_sessions.get(id).map(|c| c.evict.clone())
     }
 
     pub fn detach_plugin_session(&mut self, id: &str) {
@@ -1306,6 +1316,38 @@ mod tests {
         assert!(state.resume_plugin_session(&away).is_none(), "an overflowed session must re-bootstrap");
         assert!(state.resume_plugin_session(&live).is_some());
         assert!(state.frames_after(0, &live).0.is_empty(), "a session never gets its own frames");
+    }
+
+    #[test]
+    fn an_attached_session_that_stops_reading_is_evicted_instead_of_growing_the_outbox() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"T","tree":{"ReplicatedStorage":{"$path":"src"}}}"#,
+        )
+        .expect("write project");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        let project = Project::load(&root.join("default.project.json")).expect("load project");
+        let mut state = ProjectState::bootstrap(root, project, false, false).expect("bootstrap");
+        let ping = |seq| Arc::new(ServerMsg::Pong { seq });
+
+        let (stalled, _) = state.open_plugin_session();
+        let evicted = state.eviction_signal(&stalled).expect("signal");
+        let (healthy, healthy_cursor) = state.open_plugin_session();
+        for seq in 0..(MAX_ATTACHED_LAG as u64 + 5) {
+            state.publish(None, ping(seq));
+            healthy_cursor.store(state.outbox_seq, Ordering::Release);
+        }
+        assert!(state.outbox.len() <= MAX_ATTACHED_LAG, "outbox grew to {}", state.outbox.len());
+        assert!(state.resume_plugin_session(&stalled).is_none(), "an evicted session must re-bootstrap");
+        assert!(state.resume_plugin_session(&healthy).is_some());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("rt");
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(100), evicted.notified())
+                .await
+                .expect("the stalled session's loop is told to close");
+        });
     }
 
     #[test]
