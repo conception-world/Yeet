@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -264,6 +264,7 @@ pub struct ProjectState {
     pub sourcemap_tx: Option<mpsc::UnboundedSender<()>>,
     pub unreadable_files: HashMap<String, String>,
     pub name_aliases: BTreeMap<String, String>,
+    pub base_dirty: AtomicBool,
 }
 
 pub type SharedState = Arc<RwLock<ProjectState>>;
@@ -323,6 +324,7 @@ impl ProjectState {
             sourcemap_tx: None,
             unreadable_files: HashMap::new(),
             name_aliases: load_name_aliases(root),
+            base_dirty: AtomicBool::new(false),
         };
         let persisted = match tree::load_base_tree(root) {
             Ok(persisted) => persisted,

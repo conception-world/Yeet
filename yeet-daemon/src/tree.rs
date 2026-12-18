@@ -34,13 +34,20 @@ fn base_tree_path(project_root: &Path) -> PathBuf {
 /// and renames — same atomicity guarantee as the source-file writer in
 /// `main::atomic_write`, duplicated here so this module stays self-contained.
 pub fn save_base_tree(project_root: &Path, tree: &Tree) -> Result<()> {
+    write_base_tree_bytes(project_root, &encode_base_tree(tree)?)
+}
+
+pub fn encode_base_tree(tree: &Tree) -> Result<Vec<u8>> {
+    rmp_serde::to_vec_named(tree).context("encode base tree")
+}
+
+pub fn write_base_tree_bytes(project_root: &Path, bytes: &[u8]) -> Result<()> {
     let path = base_tree_path(project_root);
     let dir = path
         .parent()
         .expect(".yeet directory path must have a parent");
     std::fs::create_dir_all(dir)
         .with_context(|| format!("create {}", dir.display()))?;
-    let bytes = rmp_serde::to_vec_named(tree).context("encode base tree")?;
     let tmp = {
         let mut os = path.as_os_str().to_owned();
         os.push(".tmp");
@@ -56,7 +63,7 @@ pub fn save_base_tree(project_root: &Path, tree: &Tree) -> Result<()> {
     {
         let mut f = std::fs::File::create(&tmp)
             .with_context(|| format!("create {}", tmp.display()))?;
-        f.write_all(&bytes)
+        f.write_all(bytes)
             .with_context(|| format!("write {}", tmp.display()))?;
         f.sync_all()
             .with_context(|| format!("fsync {}", tmp.display()))?;

@@ -189,6 +189,7 @@ const FS_RENAME_PAIR_TTL: Duration = Duration::from_millis(250);
 /// into a single `sourcemap.json` rewrite (M1). Long enough to swallow a burst,
 /// short enough that the LSP sees a fresh map within a fraction of a second.
 const SOURCEMAP_DEBOUNCE: Duration = Duration::from_millis(300);
+const BASE_PERSIST_INTERVAL: Duration = Duration::from_millis(250);
 
 struct CliArgs {
     project_root: PathBuf,
@@ -411,6 +412,7 @@ async fn main() -> Result<()> {
     let (bcast_tx, _) = broadcast::channel::<Arc<ServerMsg>>(BROADCAST_CAPACITY);
 
     tokio::spawn(event_pump(state.clone(), fs_rx, bcast_tx.clone()));
+    tokio::spawn(base_persister(state.clone()));
     if let Some(sourcemap_rx) = sourcemap_rx {
         tokio::spawn(sourcemap_writer(state.clone(), sourcemap_rx, sourcemap_sig));
     }
@@ -500,7 +502,7 @@ async fn main() -> Result<()> {
     let result = tokio::select! {
         res = accept_loop(
             listener,
-            state,
+            state.clone(),
             sessions,
             bcast_tx,
             enforce_loopback_host,
@@ -514,6 +516,8 @@ async fn main() -> Result<()> {
         }
         () = SHUTDOWN.notified() => Ok(()),
     };
+
+    flush_base(&state).await;
 
     // Clean exit: drop our row. A SIGKILL, a panic, or a force-quit skips this
     // entirely, which is exactly why readers prune by probing the port rather
@@ -2694,9 +2698,41 @@ async fn refresh_pending_conflict(
     Ok(())
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn persist_base(guard: &ProjectState) -> Result<()> {
-    tree::save_base_tree(&guard.root, &guard.tree_base)?;
+    guard.base_dirty.store(true, std::sync::atomic::Ordering::Release);
     Ok(())
+}
+
+static BASE_WRITE: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
+
+async fn flush_base(state: &SharedState) {
+    let _write = BASE_WRITE.lock().await;
+    let (root, encoded) = {
+        let guard = state.read().await;
+        if !guard.base_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        (guard.root.clone(), tree::encode_base_tree(&guard.tree_base))
+    };
+    let written = match encoded {
+        Ok(bytes) => tokio::task::spawn_blocking(move || tree::write_base_tree_bytes(&root, &bytes))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = written {
+        warn!(error = %format!("{e:#}"), "could not persist the base tree; will retry");
+        state.read().await.base_dirty.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+async fn base_persister(state: SharedState) {
+    loop {
+        tokio::time::sleep(BASE_PERSIST_INTERVAL).await;
+        flush_base(&state).await;
+    }
 }
 
 /// Converts a `FileConflict` (with `auto_hunks` and internal fields) to the
@@ -9852,5 +9888,50 @@ mod security_tests {
             "fallback port {port} must not be inside the (full) window"
         );
         assert_ne!(port, 0, "the OS must have assigned a real port");
+    }
+}
+
+#[cfg(test)]
+mod base_persist_tests {
+    use super::{flush_base, persist_base};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::RwLock;
+    use yeet_daemon::project::Project;
+    use yeet_daemon::protocol::ScriptKind;
+    use yeet_daemon::state::{sha256_hex, ProjectState, SharedState};
+    use yeet_daemon::tree::{load_base_tree, TreeEntry};
+
+    #[tokio::test]
+    async fn a_base_change_reaches_disk_on_the_next_flush_not_on_every_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"P","tree":{"$className":"DataModel","ServerScriptService":{"$className":"ServerScriptService","$path":"src"}}}"#,
+        )
+        .expect("project");
+        std::fs::create_dir(root.join("src")).expect("src");
+        let project = Project::load(&root.join("default.project.json")).expect("load");
+        let state: SharedState = Arc::new(RwLock::new(
+            ProjectState::bootstrap(root, project, false, false).expect("bootstrap"),
+        ));
+        let entry = TreeEntry {
+            kind: ScriptKind::ModuleScript,
+            content: "return 1".to_owned(),
+            sha256: sha256_hex(b"return 1"),
+        };
+        for _ in 0..3 {
+            let mut guard = state.write().await;
+            guard.tree_base.insert("src/A.luau".to_owned(), entry.clone());
+            persist_base(&guard).expect("mark");
+        }
+        let on_disk = load_base_tree(root).expect("read").expect("present");
+        assert!(on_disk.get("src/A.luau").is_none(), "persist_base must only mark the base dirty");
+        flush_base(&state).await;
+        let on_disk = load_base_tree(root).expect("read").expect("present");
+        assert_eq!(on_disk.get("src/A.luau"), Some(&entry));
+        assert!(!state.read().await.base_dirty.load(Ordering::Acquire));
+        assert!(!root.join(".yeet/base-tree.msgpack.tmp").exists());
     }
 }
