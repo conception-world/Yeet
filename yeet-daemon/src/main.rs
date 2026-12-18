@@ -239,6 +239,7 @@ async fn main() -> Result<()> {
         "yeet-daemon starting"
     );
     let args = parse_args()?;
+    let _root_lock = lock_project_root(&args.project_root)?;
     info!(
         root = %args.project_root.display(),
         debug_echo = args.debug_echo,
@@ -523,6 +524,35 @@ async fn main() -> Result<()> {
     }
 
     result
+}
+
+fn lock_project_root(root: &Path) -> Result<std::fs::File> {
+    let dir = root.join(".yeet");
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let path = dir.join("daemon.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let id = registry::daemon_id_for(root);
+            let owner = registry::read_live()
+                .ok()
+                .and_then(|live| live.into_iter().find(|e| e.daemon_id == id))
+                .map(|e| format!(" (pid {}, port {})", e.pid, e.port))
+                .unwrap_or_default();
+            bail!(
+                "another yeet-daemon is already serving {}{owner}. Stop it, or connect to it, \
+                 instead of starting a second one; this daemon exits without touching .yeet/",
+                registry::normalize_root_for_display(root)
+            )
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("lock {}", path.display())),
+    }
 }
 
 static SHUTDOWN: std::sync::LazyLock<tokio::sync::Notify> =

@@ -120,7 +120,44 @@ async fn killing_the_daemon_mid_burst_of_studio_edits_loses_nothing_after_restar
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: second daemon overwrites auth-token, no single-instance lock"]
+async fn second_daemon_on_the_same_folder_refuses_to_start_and_leaves_yeet_state_alone() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 1")])?;
+    let first = ws.start()?;
+    let mut plugin = first.plugin().await?;
+    plugin.edit("src/A.luau", "return 2").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_secs(1)).await;
+    let token = first.token();
+    let base = std::fs::read(ws.abs(".yeet/base-tree.msgpack"))?;
+    let session = std::fs::read(ws.abs(".yeet/session.json"))?;
+    let second = start_at(ws.root(), ws.home.path(), &[], Duration::from_secs(10));
+    let Err(refused) = second else {
+        panic!("a second daemon started on a folder another daemon already serves");
+    };
+    assert!(
+        format!("{refused:#}").contains("already serving"),
+        "the refusal must say another daemon owns the folder: {refused:#}"
+    );
+    assert_eq!(first.token(), token, "the refused daemon rotated the auth token");
+    assert_eq!(std::fs::read(ws.abs(".yeet/base-tree.msgpack"))?, base, "the refused daemon rewrote the base tree");
+    assert_eq!(std::fs::read(ws.abs(".yeet/session.json"))?, session, "the refused daemon rewrote session.json");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_left_by_a_killed_daemon_is_taken_over() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 1")])?;
+    let mut first = ws.start()?;
+    let old = first.token();
+    first.kill();
+    assert!(ws.abs(".yeet/daemon.lock").exists(), "the lock file should outlive a killed daemon");
+    let second = ws.start()?;
+    assert_ne!(second.token(), old);
+    let plugin = second.plugin().await?;
+    assert_eq!(plugin.files.len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn second_daemon_on_the_same_folder_does_not_lock_clients_out_of_the_first() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 1")])?;
     let first = ws.start()?;
