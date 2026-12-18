@@ -205,7 +205,6 @@ async fn real_git_merge_that_rewrites_100_files_converges() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: delete+recreate inside the ACK window deletes the script in Studio"]
 async fn delete_and_recreate_same_content_after_150ms_produces_no_visible_change() -> Result<()> {
     let _serial = common::edge::serial();
     let ws = project(40)?;

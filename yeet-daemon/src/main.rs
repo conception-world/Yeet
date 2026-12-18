@@ -973,7 +973,8 @@ async fn handle_fs_event(
             // When several pending entries share the sha, prefer the one
             // whose basename (file stem) matches the new path, else the
             // oldest by `since`.
-            let rename_pick = if prev_hash.is_none() {
+            let recreated_in_place = guard.fs_removed_pending.remove(&rel).is_some();
+            let rename_pick = if prev_hash.is_none() && !recreated_in_place {
                 let new_stem = Path::new(&rel).file_stem().and_then(|s| s.to_str());
                 guard
                     .fs_removed_pending
@@ -1142,7 +1143,11 @@ async fn handle_fs_event(
                 let still_pending = {
                     let mut guard = state2.write().await;
                     let was_pending = guard.fs_removed_pending.remove(&rel2).is_some();
-                    if was_pending {
+                    if was_pending && file_exists_with_exact_case(&abs) {
+                        if let Err(e) = guard.ingest_fs_file(&abs) {
+                            warn!(path = %rel2, error = ?e, "re-reading a file recreated after its removal failed");
+                        }
+                    } else if was_pending {
                         // B5: a real delete (no rename paired within the
                         // window) — drop the orphaned attribute map too,
                         // mirroring `delete_from_fs`. A paired rename instead
@@ -1167,6 +1172,17 @@ async fn handle_fs_event(
 
     // From here on we're holding nothing; re-acquire to run the merge step.
     reconcile_path(state, &path, bcast_tx).await
+}
+
+fn file_exists_with_exact_case(abs: &Path) -> bool {
+    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
+        return false;
+    };
+    std::fs::read_dir(parent).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|e| e.file_name() == name && e.file_type().is_ok_and(|t| t.is_file()))
+    })
 }
 
 /// Recovers from a watcher backend error/overflow (AUDITORIA-YEET.md M19):
