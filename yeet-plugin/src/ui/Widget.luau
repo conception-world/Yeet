@@ -803,7 +803,7 @@ function Widget.new(plugin: Plugin, initialSettings: WidgetSettings?): Widget
       skipHttpEnabledCheck = false,
       verboseLogging = false,
       autoConfirmBulkSync = false,
-      teamCreateOnlyMyEdits = true,
+      teamCreateOnlyMyEdits = false,
       daemonUrl = DAEMON_URL,
     },
     onOpenSettings = nil :: (() -> ())?,

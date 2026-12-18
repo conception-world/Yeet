@@ -75,7 +75,7 @@ local KEY_AUTO_CONNECT = "yeet_setting_autoConnect"
 local KEY_SKIP_HTTP_CHECK = "yeet_setting_skipHttpEnabledCheck"
 local KEY_VERBOSE = "yeet_setting_verboseLogging"
 local KEY_AUTO_CONFIRM_BULK = "yeet_setting_autoConfirmBulkSync"
-local KEY_TEAM_CREATE_ONLY_MINE = "yeet_setting_teamCreateOnlyMyEdits"
+local KEY_TEAM_CREATE_ONLY_MINE = "yeet_setting_teamCreateOnlyMyEdits_v2"
 local KEY_DAEMON_URL = "yeet_setting_daemonUrl"
 
 -- Decodes a value `plugin:GetSetting` returned. Three formats are
@@ -139,7 +139,7 @@ function Settings.load(p: Plugin): Settings
 		skipHttpEnabledCheck = readBool(p, KEY_SKIP_HTTP_CHECK, false),
 		verboseLogging = readBool(p, KEY_VERBOSE, false),
 		autoConfirmBulkSync = readBool(p, KEY_AUTO_CONFIRM_BULK, false),
-		teamCreateOnlyMyEdits = readBool(p, KEY_TEAM_CREATE_ONLY_MINE, true),
+		teamCreateOnlyMyEdits = readBool(p, KEY_TEAM_CREATE_ONLY_MINE, false),
 		daemonUrl = readString(p, KEY_DAEMON_URL, DEFAULT_DAEMON_URL),
 	}
 end
@@ -269,7 +269,7 @@ function Settings.defaults(): Settings
 		skipHttpEnabledCheck = false,
 		verboseLogging = false,
 		autoConfirmBulkSync = false,
-		teamCreateOnlyMyEdits = true,
+		teamCreateOnlyMyEdits = false,
 		daemonUrl = DEFAULT_DAEMON_URL,
 	}
 end
