@@ -97,3 +97,24 @@ async fn ambiguous_collision_suffixes_are_surfaced_not_auto_created() -> Result<
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pulled_escaped_name_pairs_with_the_unpaired_studio_script_instead_of_duplicating_it() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 1\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = studio_with(&daemon, &[("src/A.luau", "return 1\n"), ("src/Gun: AK47.luau", "return 'gun'\n")]).await?;
+    plugin.report_snapshot().await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_millis(800)).await;
+    plugin.frames.clear();
+
+    ws.write("src/Gun_ AK47.luau", b"return 'gun from the branch'\n");
+    plugin.pump(Duration::from_millis(400), Duration::from_secs(2)).await;
+    let seen = created_paths(&plugin);
+    assert!(!seen.iter().any(|p| p == "src/Gun_ AK47.luau"), "Studio got a duplicate of Gun: AK47: {seen:?}");
+    let conflict = plugin.frames.iter().any(|v| {
+        v["type"] == "conflict_detected"
+            && v["conflicts"].as_array().is_some_and(|c| c.iter().any(|c| c["path"] == "src/Gun: AK47.luau"))
+    });
+    assert!(conflict, "the paired script should surface as a conflict: {:?}", plugin.frames);
+    Ok(())
+}

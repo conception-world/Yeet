@@ -1750,11 +1750,54 @@ tokio::task_local! {
 /// Runs `merge_file` for `path` and applies the outcome, including I/O and
 /// broadcasts. Caller is expected to have already updated whichever tree
 /// triggered the change.
+async fn pair_before_create(
+    state: &SharedState,
+    path: &str,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+) -> Option<String> {
+    let creates = |g: &ProjectState| {
+        g.tree_fs.contains_key(path)
+            && !g.tree_studio.contains_key(path)
+            && !g.tree_base.contains_key(path)
+            && !g.pending_applies.contains_key(path)
+            && !g.name_aliases.contains_key(path)
+    };
+    if !creates(&*state.read().await) {
+        return Some(path.to_owned());
+    }
+    let mut guard = state.write().await;
+    if !creates(&guard) {
+        return Some(path.to_owned());
+    }
+    if guard.pair_escaped_names().contains(path) {
+        drop(guard);
+        warn!(path = %path, "new disk file matches more than one unpaired Studio script; not creating it in Studio");
+        broadcast_server_msg(
+            state,
+            bcast_tx,
+            ServerMsg::NameCollision {
+                path: path.to_owned(),
+                message: format!("{path} matches more than one Studio script by escaped name; pick a side in the sync preview"),
+            },
+        )
+        .await;
+        return None;
+    }
+    if guard.tree_fs.contains_key(path) {
+        return Some(path.to_owned());
+    }
+    guard.name_aliases.iter().find(|(_, d)| d.as_str() == path).map(|(s, _)| s.clone()).or_else(|| Some(path.to_owned()))
+}
+
 async fn reconcile_path(
     state: &SharedState,
     path: &str,
     bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
 ) -> Result<()> {
+    let Some(path) = pair_before_create(state, path, bcast_tx).await else {
+        return Ok(());
+    };
+    let path = path.as_str();
     let (outcome, has_pending) = {
         let guard = state.read().await;
         let outcome = match guard.pending_applies.get(path) {
