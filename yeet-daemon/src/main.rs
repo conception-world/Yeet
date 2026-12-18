@@ -3766,7 +3766,8 @@ async fn handle_studio_renamed(
     // shape (source gone, destination present, trees point at the new path)
     // and skip it — re-running the I/O would needlessly re-write the file, and
     // the plugin that originated the move has already reparented the instance.
-    if matches!(case, RenameCase::LeafToLeaf)
+    // AVISO: DirToDir must stay here too; the plugin echoes a disk folder rename back and the echo rewrote init with stale content.
+    if matches!(case, RenameCase::LeafToLeaf | RenameCase::DirToDir)
         && !old_abs.exists()
         && new_abs.exists()
         && guard.tree_fs.contains_key(&new_path)

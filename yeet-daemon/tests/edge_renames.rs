@@ -270,3 +270,35 @@ async fn renaming_a_script_and_its_sidecar_on_disk_keeps_the_attributes() -> Res
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn studio_echo_of_a_disk_file_rename_does_not_overwrite_a_disk_edit() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'a'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    std::fs::rename(ws.abs("src/A.luau"), ws.abs("src/B.luau"))?;
+    plugin.wait_for(Duration::from_secs(3), |v| v["type"] == "file_renamed" && v["new_path"] == "src/B.luau").await?;
+    ws.write("src/B.luau", b"return 'edited right after the rename'\n");
+    plugin.rename("src/A.luau", "src/B.luau", "return 'a'\n").await?;
+    plugin.pump(Duration::from_millis(400), Duration::from_millis(1500)).await;
+    let disk = ws.read("src/B.luau").unwrap_or_default();
+    assert!(disk.contains("edited right after"), "the rename echo overwrote a disk edit: {disk:?}");
+    assert!(ws.read("src/A.luau").is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn studio_echo_of_a_disk_folder_rename_does_not_overwrite_a_disk_edit() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/Old/init.luau", "return 'old'\n"), ("src/Old/Child.luau", "return 'c'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    std::fs::rename(ws.abs("src/Old"), ws.abs("src/New"))?;
+    plugin.wait_for(Duration::from_secs(3), |v| v["type"] == "file_renamed" && v["new_path"] == "src/New/init.luau").await?;
+    ws.write("src/New/init.luau", b"return 'edited right after the rename'\n");
+    plugin.rename("src/Old/init.luau", "src/New/init.luau", "return 'old'\n").await?;
+    plugin.pump(Duration::from_millis(400), Duration::from_millis(1500)).await;
+    let disk = ws.read("src/New/init.luau").unwrap_or_default();
+    assert!(disk.contains("edited right after"), "the rename echo overwrote a disk edit: {disk:?}");
+    assert!(!ws.abs("src/Old").exists(), "the echo recreated the old folder");
+    Ok(())
+}
