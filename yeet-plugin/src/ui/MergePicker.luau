@@ -77,10 +77,10 @@ type self = {
 	handlers: Handlers?,
 }
 
-export type MergePicker = typeof(setmetatable({} :: self, MergePicker))
-
 local MergePicker = {}
 MergePicker.__index = MergePicker
+
+export type MergePicker = typeof(setmetatable({} :: self, MergePicker))
 
 -- Per-VM unique WIDGET_ID. See BulkSyncPreview.luau for the rationale.
 local WIDGET_ID = string.format(

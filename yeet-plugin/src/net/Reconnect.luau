@@ -74,9 +74,9 @@ local MAX_BACKOFF_SEC = 30
 local HEARTBEAT_SEC = 30
 local HEARTBEAT_TIMEOUT_SEC = 90
 local OPEN_TIMEOUT_SEC = 5
-local HELLO_TIMEOUT_SEC = 10
+local HELLO_TIMEOUT_SEC = 30
 local OUTGOING_BUFFER_CAP = 4096
--- AVISO: keep below RATE_LIMIT_CAPACITY / RATE_LIMIT_PER_SEC in yeet-daemon/src/main.rs; the daemon drops frames above them.
+-- AVISO: keep at or below RATE_LIMIT_CAPACITY / RATE_LIMIT_PER_SEC in yeet-daemon/src/main.rs; the daemon throttles above them, and daemons before the throttle drop frames.
 local SEND_BURST = 1000
 local SEND_PER_SEC = 1000
 

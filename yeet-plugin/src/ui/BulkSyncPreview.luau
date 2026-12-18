@@ -1102,11 +1102,9 @@ function BulkSyncPreview.open(
     task.wait(1)
     if not self.gui.Enabled then
       warn(
-        string.format(
-          "[Yeet] BulkSyncPreview.open: gui.Enabled REVERTED to false within 1s — "
-            .. "Studio rejected the visibility request. Try the 'Show Sync' "
-            .. "toolbar button or Reset Plugin Layout."
-        )
+        "[Yeet] BulkSyncPreview.open: gui.Enabled REVERTED to false within 1s — "
+          .. "Studio rejected the visibility request. Try the 'Show Sync' "
+          .. "toolbar button or Reset Plugin Layout."
       )
     end
   end)

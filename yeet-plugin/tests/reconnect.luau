@@ -208,6 +208,8 @@ do
 	local handle = loadReconnect(conns).run("ws://a", handlers(log))
 	conns[1].handlers.onOpen()
 	task.wait(10.3)
+	check("a slow daemon gets more than 10 s to answer the hello", not contains(log, "did not answer the hello"))
+	task.wait(20)
 	check("a daemon that never answers the hello times out", contains(log, "did not answer the hello") and contains(log, "reconnecting:1"))
 	handle:close()
 end
@@ -218,7 +220,7 @@ do
 	local handle = loadReconnect(conns).run("ws://a", handlers(log))
 	conns[1].handlers.onOpen()
 	conns[1].handlers.onMessage({ type = "auth_challenge" })
-	task.wait(10.3)
+	task.wait(30.3)
 	check("any daemon frame satisfies the hello timeout", not contains(log, "did not answer the hello"))
 	handle:close()
 end
