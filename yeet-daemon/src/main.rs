@@ -244,6 +244,16 @@ async fn main() -> Result<()> {
     );
     let args = parse_args()?;
     let _root_lock = lock_project_root(&args.project_root)?;
+    let yeet_ignore = args.project_root.join(".yeet").join(".gitignore");
+    if !yeet_ignore.exists()
+        && let Err(e) = std::fs::write(&yeet_ignore, "*\n")
+    {
+        warn!(error = %e, "could not write .yeet/.gitignore");
+    }
+    let pruned = yeet_daemon::backup::prune(&args.project_root, yeet_daemon::backup::MAX_AGE);
+    if pruned > 0 {
+        info!(pruned, "removed backups older than 7 days");
+    }
     let scanning = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let progress = {
         let scanning = scanning.clone();
@@ -1915,6 +1925,16 @@ async fn write_to_fs(
         Some(raw) => encode_preserving_line_endings(raw, &content, meta),
         None => encode_for_disk(&content, meta),
     };
+    let backup = match previous.as_deref().filter(|raw| *raw != encoded) {
+        Some(raw) => match yeet_daemon::backup::save(&guard.root, &fs_rel, raw.as_bytes()) {
+            Ok(rel) => Some(rel),
+            Err(e) => {
+                drop(guard);
+                return backup_failed(state, path, &e, bcast_tx).await;
+            }
+        },
+        None => None,
+    };
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("mkdir -p {}", parent.display()))?;
@@ -1981,7 +2001,7 @@ async fn write_to_fs(
             sha_before: sha_before.as_deref(),
             sha_after: Some(&sha),
             session_id: &session_id,
-            note: None,
+            note: backup.as_deref(),
         },
     );
     if broadcast_to_studio {
@@ -2062,6 +2082,16 @@ async fn delete_from_fs(
             return Box::pin(reconcile_path(state, path, bcast_tx)).await;
         }
     }
+    let backup = match &previous {
+        Some(raw) => match yeet_daemon::backup::save(&guard.root, &fs_rel, raw.as_bytes()) {
+            Ok(rel) => Some(rel),
+            Err(e) => {
+                drop(guard);
+                return backup_failed(state, path, &e, bcast_tx).await;
+            }
+        },
+        None => None,
+    };
     if abs.is_file() {
         std::fs::remove_file(&abs)
             .with_context(|| format!("remove {}", abs.display()))?;
@@ -2124,7 +2154,7 @@ async fn delete_from_fs(
             sha_before: sha_before.as_deref(),
             sha_after: None,
             session_id: &session_id,
-            note: None,
+            note: backup.as_deref(),
         },
     );
     if broadcast_to_studio {
@@ -2138,6 +2168,27 @@ async fn delete_from_fs(
         .await;
     }
     Ok(())
+}
+
+async fn backup_failed(
+    state: &SharedState,
+    path: &str,
+    error: &anyhow::Error,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+) -> Result<()> {
+    let reason = format!("could not back up {path} under .yeet/backup, so the file was left untouched: {error:#}");
+    warn!(path = %path, "{reason}");
+    broadcast_server_msg(
+        state,
+        bcast_tx,
+        ServerMsg::SyncError {
+            kind: SyncErrorKind::HandlerFailed,
+            path: path.to_owned(),
+            reason: reason.clone(),
+        },
+    )
+    .await;
+    bail!(reason)
 }
 
 /// Returns true when `candidate` may safely be removed by the prune
