@@ -67,7 +67,6 @@ async fn six_megabyte_script_from_studio_reaches_disk_within_2s() -> Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: aggressive prune deletes folders holding only non-script files"]
 async fn binary_and_rojo_data_files_in_script_free_folders_survive_start_and_connect() -> Result<()> {
     let rbxm: &[u8] = b"<roblox!\x89\xff\x0d\x0a\x1a\x0a\x00\x00binary model";
     let ws = Workspace::new(&[
@@ -96,7 +95,6 @@ async fn binary_and_rojo_data_files_in_script_free_folders_survive_start_and_con
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: aggressive prune deletes folders holding only non-script files"]
 async fn model_file_survives_when_studio_deletes_the_last_script_beside_it() -> Result<()> {
     let ws = Workspace::new(&[
         ("src/Keep.luau", b"return 0"),

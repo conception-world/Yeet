@@ -2068,7 +2068,7 @@ fn prune_all_empty_subdirs_pass(
     let mut removed = 0usize;
     let mut visited = 0usize;
     let mut refused_unsafe = 0usize;
-    let mut kept_with_code = 0usize;
+    let mut kept_non_empty = 0usize;
     for mount in mapping_roots {
         // Collect every directory under `mount` in deepest-first order.
         // Then process serially without any walker state to invalidate.
@@ -2109,44 +2109,14 @@ fn prune_all_empty_subdirs_pass(
                 }
                 continue;
             }
-            // Aggressive sweep extension: a subtree that contains no
-            // `.luau` / `.lua` source file is logically dead — its
-            // contents are scaffolding from an earlier syncback (init
-            // metas, package-manager leftovers, sentinel files like
-            // `.gitkeep`). Drop the whole subtree so users don't see
-            // ghost folders in the IDE after every reconnect (this is
-            // the Wally/pesde leftover scenario users keep hitting).
-            if aggressive {
-                if subtree_has_no_code(candidate) {
-                    match std::fs::remove_dir_all(candidate) {
-                        Ok(()) => {
-                            removed += 1;
-                            tracing::info!(
-                                dir = %candidate.display(),
-                                "prune: removed code-less subtree"
-                            );
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                dir = %candidate.display(),
-                                error = ?e,
-                                "prune: code-less remove_dir_all skipped"
-                            );
-                        }
-                    }
-                } else {
-                    kept_with_code += 1;
-                }
-            } else {
-                kept_with_code += 1;
-            }
+            kept_non_empty += 1;
         }
     }
     if visited > 0 {
         tracing::info!(
             visited,
             removed,
-            kept_with_code,
+            kept_non_empty,
             refused_unsafe,
             aggressive,
             "prune pass summary"
@@ -2182,41 +2152,6 @@ fn collect_dirs_bottom_up(start: &Path, out: &mut Vec<PathBuf>) {
         }
     }
     out.push(start.to_path_buf());
-}
-
-/// Returns true when no `.luau` / `.lua` file lives anywhere beneath `dir`.
-/// Empty subtrees and subtrees made up entirely of `.meta.json` artifacts,
-/// `.gitkeep`-style sentinels, READMEs or `.rbxm` blobs all count as
-/// "no code present" — Yeet treats the directory as a structural orphan
-/// of an old syncback and prunes it. The user explicitly asked for this:
-/// "deletar todas as pastas que não contêm um código dentro".
-///
-/// We deliberately do NOT classify `.rbxm` as code. The intent is that
-/// folders without source files are scaffolding produced by the syncback
-/// (`init.meta.json` for an empty Folder instance, package-manager
-/// leftovers, etc.) and re-emit deterministically on the next syncback
-/// if Studio still wants them.
-///
-/// Symlinks aren't followed (`follow_links(false)`); a symlink entry has
-/// `file_type().is_file()` false on most platforms, but even where it
-/// reports true the surrounding `is_safe_to_prune_with` already refused
-/// the candidate root by junction check.
-fn subtree_has_no_code(dir: &Path) -> bool {
-    let walker = walkdir::WalkDir::new(dir).follow_links(false);
-    for entry in walker.into_iter().filter_map(Result::ok) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Some(name) = entry.path().file_name().and_then(|s| s.to_str()) else {
-            // Non-UTF-8 file names: be conservative, treat as "code present"
-            // so we don't blow away unfamiliar user content.
-            return false;
-        };
-        if classify(name).is_some() {
-            return false;
-        }
-    }
-    true
 }
 
 /// Runs the aggressive sweep across the project's `$path` mappings. Shared
@@ -6935,12 +6870,7 @@ mod prune_tests {
     // ─── prune_all_empty_subdirs (aggressive sweep) ─────────────────────
 
     #[test]
-    fn aggressive_sweep_drops_meta_only_subtree_inside_packages() {
-        // Real-world Wally / pesde landings users see after a syncback:
-        // a deep Packages/_Index/<pkg>/<sub>/ tree where every leaf carries
-        // an `init.meta.json` but no `.luau`. Conservative skip-by-name
-        // would refuse this tree; the aggressive sweep recognises it as
-        // dead metadata and removes it whole.
+    fn aggressive_sweep_keeps_meta_only_subtree_inside_packages() {
         let (_d, root) = make_root();
         let mount = root.join("src");
         let leaf = mount.join("Packages/_Index/foo@1.0.0/foo");
@@ -6949,9 +6879,8 @@ mod prune_tests {
         touch(&leaf.parent().unwrap().join("init.meta.json"));
         let mount_canon = fs::canonicalize(&mount).expect("canonicalize");
         let removed = prune_all_empty_subdirs_with(&root, &[mount_canon], /*aggressive=*/ true);
-        assert!(removed >= 1, "expected the meta-only tree to be pruned");
-        assert!(!mount.join("Packages").exists(), "Packages/ should be gone");
-        assert!(mount.exists(), "mount itself preserved");
+        assert_eq!(removed, 0);
+        assert!(leaf.join("init.meta.json").exists());
     }
 
     #[test]
@@ -6973,21 +6902,17 @@ mod prune_tests {
     }
 
     #[test]
-    fn aggressive_sweep_drops_dir_with_no_luau_even_if_other_files_present() {
-        // The user explicitly asked: any directory whose subtree has no
-        // descendant `.luau` / `.lua` file should be pruned, regardless
-        // of incidental sentinel files (`.gitkeep`, README placeholders,
-        // package-manager metadata). That matches what Rojo / Argon
-        // emit on the disk side.
+    fn aggressive_sweep_keeps_dir_with_no_luau_but_other_files() {
         let (_d, root) = make_root();
         let mount = root.join("src");
-        let dir = mount.join("scaffolding");
+        let dir = mount.join("Models");
         fs::create_dir_all(&dir).expect("mkdir");
-        touch(&dir.join("README.md"));
+        touch(&dir.join("Car.rbxm"));
         touch(&dir.join(".gitkeep"));
         let mount_canon = fs::canonicalize(&mount).expect("canonicalize");
         let _ = prune_all_empty_subdirs_with(&root, &[mount_canon], /*aggressive=*/ true);
-        assert!(!dir.exists(), "directory without code should have been pruned");
+        assert!(dir.join("Car.rbxm").exists());
+        assert!(dir.join(".gitkeep").exists());
     }
 
     #[test]
