@@ -51,7 +51,6 @@ async fn moving_a_folder_into_another_folder_on_disk_converges() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: folder rename needs an exact content signature, no fallback"]
 async fn renaming_a_folder_then_editing_a_child_immediately_still_converges() -> Result<()> {
     let ws = Workspace::with_text(&[
         ("src/Old/A.luau", "return 'a'"),

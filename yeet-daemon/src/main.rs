@@ -1309,6 +1309,8 @@ fn find_dir_rename_source(
             start = end + 1;
         }
     }
+    let disk_names: BTreeSet<&str> = disk_sig.iter().map(|(sub, _)| sub.as_str()).collect();
+    let mut best: Option<(usize, String)> = None;
     for cand in candidates {
         if cand == new_dir_rel {
             continue;
@@ -1324,11 +1326,18 @@ fn find_dir_rename_source(
             .filter(|(k, _)| k.starts_with(&prefix))
             .map(|(k, e)| (k[prefix.len()..].to_owned(), e.sha256.clone()))
             .collect();
-        if !sig.is_empty() && &sig == disk_sig {
+        if sig.is_empty() {
+            continue;
+        }
+        if &sig == disk_sig {
             return Some(cand);
         }
+        let shared = sig.iter().filter(|(sub, _)| disk_names.contains(sub.as_str())).count();
+        if shared * 2 > sig.len() && best.as_ref().is_none_or(|(n, _)| shared > *n) {
+            best = Some((shared, cand));
+        }
     }
-    None
+    best.map(|(_, cand)| cand)
 }
 
 /// Handles a `Touched` event whose path is a directory. On Windows a folder
@@ -1383,6 +1392,7 @@ async fn handle_dir_touched(
     // FileRenamed for each. Content/sha/kind come from the tracked entry,
     // which by construction (the signature match) equals what is on disk.
     let mut children: Vec<(String, String, TreeEntry)> = Vec::new();
+    let mut superseded: Vec<(String, Option<TreeEntry>, Option<TreeEntry>)> = Vec::new();
     let old_keys: Vec<String> = guard
         .tree_fs
         .keys()
@@ -1392,6 +1402,15 @@ async fn handle_dir_touched(
     for old_key in old_keys {
         let suffix = &old_key[old_prefix.len()..];
         let new_key = format!("{new_prefix}{suffix}");
+        if guard.tree_fs.contains_key(&new_key) {
+            guard.tree_fs.remove(&old_key);
+            guard.meta.remove(&old_key);
+            guard.meta_attributes.remove(&old_key);
+            let base = guard.tree_base.remove(&old_key);
+            let studio = guard.tree_studio.remove(&old_key);
+            superseded.push((old_key, base, studio));
+            continue;
+        }
         if let Some(entry) = guard.tree_fs.get(&old_key).cloned() {
             children.push((old_key, new_key, entry));
         }
@@ -1402,6 +1421,15 @@ async fn handle_dir_touched(
     rekey_tree(&mut guard.tree_studio, &old_prefix, &new_prefix);
     rekey_meta(&mut guard.meta, &old_prefix, &new_prefix);
     rekey_meta_attributes(&mut guard.meta_attributes, &old_prefix, &new_prefix);
+    for (old_key, base, studio) in &superseded {
+        if let Some(base) = base {
+            guard.tree_base.insert(old_key.clone(), base.clone());
+        }
+        if let Some(studio) = studio {
+            guard.tree_studio.insert(old_key.clone(), studio.clone());
+        }
+    }
+    guard.mark_sourcemap_dirty();
     // Re-key any collision flags so a paused path follows the rename.
     let moved_collisions: Vec<String> = guard
         .pending_collisions
@@ -1450,6 +1478,26 @@ async fn handle_dir_touched(
             },
         )
         .await;
+    }
+    let mut stale: Vec<String> = superseded.into_iter().map(|(old_key, _, _)| old_key).collect();
+    {
+        let mut guard = state.write().await;
+        for file in &disk {
+            let key = format!("{new_prefix}{}", file.subpath);
+            if guard.tree_fs.get(&key).is_some_and(|e| e.sha256 == file.sha256) {
+                continue;
+            }
+            match guard.ingest_fs_file(&new_dir_abs.join(&file.subpath)) {
+                Ok(Some(rel)) => stale.push(rel),
+                Ok(None) => {}
+                Err(e) => warn!(path = %key, error = ?e, "re-reading a renamed folder's child failed"),
+            }
+        }
+    }
+    for path in stale {
+        if let Err(e) = reconcile_path(state, &path, bcast_tx).await {
+            warn!(path = %path, error = ?e, "reconcile after a folder rename failed");
+        }
     }
     Ok(())
 }
@@ -7800,6 +7848,35 @@ mod fs_removed_pending_tests {
             !msgs.iter().any(|m| matches!(m, ServerMsg::FileDeleted { .. } | ServerMsg::FileCreated { .. })),
             "a move must not reach Studio as delete+create; got {msgs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn folder_rename_with_an_edited_child_keeps_the_renames_and_pushes_the_edit() {
+        let env = make_env(&[
+            ("src/Old/A.luau", "return 'a'"),
+            ("src/Old/B.luau", "return 'b'"),
+            ("src/Old/C.luau", "return 'c'"),
+        ])
+        .await;
+        let mut rx = env.bcast_tx.subscribe();
+        let root = root_of(&env);
+        std::fs::rename(root.join("src/Old"), root.join("src/New")).expect("mv dir");
+        std::fs::write(root.join("src/New/A.luau"), "return 'a2'").expect("edit");
+        handle_fs_event(&env.state, FileEvent::Touched(root.join("src/New")), &env.bcast_tx)
+            .await
+            .expect("dir touched");
+        let msgs = drain(&mut rx).await;
+        let renamed = msgs
+            .iter()
+            .filter(|m| matches!(m, ServerMsg::FileRenamed { old_path, .. } if old_path.starts_with("src/Old/")))
+            .count();
+        assert_eq!(renamed, 3, "every child must move as a rename; got {msgs:?}");
+        assert!(
+            msgs.iter().any(|m| matches!(m, ServerMsg::FileChanged { path, content, .. }
+                if path == "src/New/A.luau" && content == "return 'a2'")),
+            "the edit made right after the rename must reach Studio; got {msgs:?}"
+        );
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::FileDeleted { .. })), "{msgs:?}");
     }
 
     #[tokio::test]
