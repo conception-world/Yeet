@@ -13,8 +13,8 @@ import { type OutboundFrame, YeetControlChannel } from "./websocket";
 // fallback for the rare case where a daemon never reported its port, and as the
 // value to name in diagnostics about the window itself.
 const DAEMON_PORT = 34872;
-const KILL_GRACE_MS = 2000;
-const SHUTDOWN_GRACE_MS = 3000;
+const KILL_GRACE_MS = 1000;
+const SHUTDOWN_GRACE_MS = 2000;
 // Daemon version this extension build was tested against. Bumped in
 // lockstep with `package.json:version` and the daemon's
 // `CARGO_PKG_VERSION`. The bundled daemon at `bin/<os>-<arch>/` is

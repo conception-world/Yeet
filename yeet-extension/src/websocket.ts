@@ -179,6 +179,10 @@ export class YeetControlChannel extends EventEmitter {
 		}
 	}
 
+	isOpen(): boolean {
+		return this.socket?.readyState === WebSocket.OPEN;
+	}
+
 	/// Sends a frame and reports whether it actually went out. When the
 	/// socket isn't OPEN (daemon not connected yet, mid-reconnect, or
 	/// disposed), the frame is dropped: previously this happened
@@ -188,10 +192,6 @@ export class YeetControlChannel extends EventEmitter {
 	/// for every caller — so a dropped control command (bulk sync
 	/// request, pick-folder response, ...) is never invisible just
 	/// because the daemon happened to be unreachable at that moment.
-	isOpen(): boolean {
-		return this.socket?.readyState === WebSocket.OPEN;
-	}
-
 	send(msg: OutboundFrame): boolean {
 		const sock = this.socket;
 		if (sock === undefined || sock.readyState !== WebSocket.OPEN) {
