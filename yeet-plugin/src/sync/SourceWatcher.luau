@@ -91,6 +91,7 @@ type Options = {
 	resolvePath: PathResolver?,
 	isEcho: EchoPredicate,
 	hash: Hasher,
+	isLocalEdit: ((instance: Instance) -> boolean)?,
 }
 
 local SourceWatcher = {}
@@ -106,6 +107,7 @@ type self = {
 	resolvePath: PathResolver?,
 	isEcho: EchoPredicate,
 	hash: Hasher,
+	isLocalEdit: ((instance: Instance) -> boolean)?,
 	destroyed: boolean,
 }
 
@@ -122,6 +124,7 @@ function SourceWatcher.new(opts: Options): SourceWatcher
 		resolvePath = opts.resolvePath,
 		isEcho = opts.isEcho,
 		hash = opts.hash,
+		isLocalEdit = opts.isLocalEdit,
 		destroyed = false,
 	}, SourceWatcher)
 end
@@ -132,6 +135,15 @@ end
 
 function SourceWatcher.setResolvePath(self: SourceWatcher, resolver: PathResolver?)
 	self.resolvePath = resolver
+end
+
+local function fromCollaborator(self: SourceWatcher, instance: Instance, path: string, what: string): boolean
+	local isLocalEdit = self.isLocalEdit
+	if isLocalEdit == nil or isLocalEdit(instance) then
+		return false
+	end
+	self.log(`{path} {what} by a collaborator, not written to disk`)
+	return true
 end
 
 local function readSource(instance: Instance): string?
@@ -228,6 +240,10 @@ function SourceWatcher.track(self: SourceWatcher, path: string, instance: Instan
 		if current ~= entry then
 			return
 		end
+		if fromCollaborator(self, instance, entry.path, "deleted") then
+			self:untrack(entry.path)
+			return
+		end
 		-- Forward the deletion before untracking so the handler still sees
 		-- consistent state.
 		self.log(`-> file_deleted {entry.path}`)
@@ -238,6 +254,10 @@ function SourceWatcher.track(self: SourceWatcher, path: string, instance: Instan
 	entry.nameConnection = instance:GetPropertyChangedSignal("Name"):Connect(function()
 		local current = self.byInstance[instance]
 		if current ~= entry then
+			return
+		end
+		if fromCollaborator(self, instance, entry.path, "renamed") then
+			self:untrack(entry.path)
 			return
 		end
 		self.log(`[debug] Name changed: tracked={entry.path} now={instance.Name}`)
@@ -255,6 +275,10 @@ function SourceWatcher.track(self: SourceWatcher, path: string, instance: Instan
 	entry.ancestryConnection = instance.AncestryChanged:Connect(function(_, parent)
 		local current = self.byInstance[instance]
 		if current ~= entry then
+			return
+		end
+		if fromCollaborator(self, instance, entry.path, "moved") then
+			self:untrack(entry.path)
 			return
 		end
 		if parent == nil then
@@ -301,6 +325,9 @@ function SourceWatcher.track(self: SourceWatcher, path: string, instance: Instan
 		if self.isEcho(livePath, current) then
 			-- Our own write; Applier already seeded `recentlyApplied`, so the
 			-- change is a no-op from the sync perspective.
+			return
+		end
+		if fromCollaborator(self, instance, livePath, "changed") then
 			return
 		end
 		-- REGRESSION(A3): capture the user's edit synchronously, before the

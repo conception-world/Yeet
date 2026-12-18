@@ -17,6 +17,7 @@ local Discovery = require(script.Parent.Parent.net.Discovery)
 local ProjectPicker = require(script.Parent.ProjectPicker)
 local Applier = require(script.Parent.Parent.sync.Applier)
 local SourceWatcher = require(script.Parent.Parent.sync.SourceWatcher)
+local EditOrigin = require(script.Parent.Parent.sync.EditOrigin)
 local ConflictResolver = require(script.Parent.ConflictResolver)
 local BulkSyncPreview = require(script.Parent.BulkSyncPreview)
 local BulkSyncChoices = require(script.Parent.BulkSyncChoices)
@@ -161,6 +162,7 @@ type ApplierHandle = {
   ) -> (),
   setProjectRootAcceptedHook: (self: ApplierHandle, hook: ((root: string) -> ())?) -> (),
   setExpectedProjectRoot: (self: ApplierHandle, root: string?) -> (),
+  setLocalEditFilter: (self: ApplierHandle, filter: ((instance: Instance) -> boolean)?) -> (),
   setPendingEditProbe: (
     self: ApplierHandle,
     probe: ((path: string) -> (string?, string?))?
@@ -654,6 +656,7 @@ type self = {
   connection: ConnectionHandle?,
   applier: ApplierHandle?,
   sourceWatcher: SourceWatcherHandle?,
+  editOrigin: EditOrigin.EditOrigin?,
   resolver: ConflictResolverHandle,
   syncPreview: BulkSyncPreviewHandle,
   -- Lazy: created on first use to avoid the docked widget popping at
@@ -689,6 +692,7 @@ type self = {
     skipHttpEnabledCheck: boolean,
     verboseLogging: boolean,
     autoConfirmBulkSync: boolean,
+    teamCreateOnlyMyEdits: boolean,
     daemonUrl: string,
   },
   -- Wired by init.server.luau to `settingsDock:toggle()`. Stored
@@ -719,6 +723,7 @@ type WidgetSettings = {
   skipHttpEnabledCheck: boolean,
   verboseLogging: boolean,
   autoConfirmBulkSync: boolean,
+  teamCreateOnlyMyEdits: boolean,
   daemonUrl: string,
 }
 
@@ -778,6 +783,7 @@ function Widget.new(plugin: Plugin, initialSettings: WidgetSettings?): Widget
     explicitPick = false,
     applier = nil :: ApplierHandle?,
     sourceWatcher = nil :: SourceWatcherHandle?,
+    editOrigin = nil :: EditOrigin.EditOrigin?,
     resolver = resolver :: ConflictResolverHandle,
     syncPreview = syncPreview :: BulkSyncPreviewHandle,
     mergePicker = nil :: MergePickerHandle?,
@@ -797,6 +803,7 @@ function Widget.new(plugin: Plugin, initialSettings: WidgetSettings?): Widget
       skipHttpEnabledCheck = false,
       verboseLogging = false,
       autoConfirmBulkSync = false,
+      teamCreateOnlyMyEdits = true,
       daemonUrl = DAEMON_URL,
     },
     onOpenSettings = nil :: (() -> ())?,
@@ -847,6 +854,7 @@ function Widget.applySettings(self: Widget, s: {
   skipHttpEnabledCheck: boolean,
   verboseLogging: boolean,
   autoConfirmBulkSync: boolean,
+  teamCreateOnlyMyEdits: boolean,
   daemonUrl: string,
 })
   local prev = self.settings
@@ -894,6 +902,7 @@ function Widget.applySettings(self: Widget, s: {
     or prev.skipHttpEnabledCheck ~= s.skipHttpEnabledCheck
     or prev.verboseLogging ~= s.verboseLogging
     or prev.autoConfirmBulkSync ~= s.autoConfirmBulkSync
+    or prev.teamCreateOnlyMyEdits ~= s.teamCreateOnlyMyEdits
   then
     self:_appendLog("settings updated")
   end
@@ -1244,6 +1253,11 @@ function Widget._teardownConnection(self: Widget)
     existingWatcher:destroy()
   end
   self.sourceWatcher = nil
+  local existingOrigin = self.editOrigin
+  if existingOrigin then
+    existingOrigin:destroy()
+  end
+  self.editOrigin = nil
   self.syncPreview:close()
   -- `_setConnected` short-circuits when the bool doesn't change; if
   -- we tore down a connection that never reached `onOpen` (still in
@@ -1341,8 +1355,33 @@ function Widget._onConnectPressed(self: Widget)
       self:_appendLog(`!! could not remember this place's project: {failure}`)
     end
   end)
+  local isLocalEdit: ((instance: Instance) -> boolean)? = nil
+  local previousOrigin = self.editOrigin
+  if previousOrigin ~= nil then
+    previousOrigin:destroy()
+    self.editOrigin = nil
+  end
+  if EditOrigin.teamCreateDetected() then
+    if self.settings.teamCreateOnlyMyEdits then
+      local origin = EditOrigin.new({
+        scriptEditor = game:GetService("ScriptEditorService"),
+        selection = game:GetService("Selection"),
+        changeHistory = game:GetService("ChangeHistoryService"),
+        now = os.clock,
+      })
+      self.editOrigin = origin
+      isLocalEdit = function(instance: Instance): boolean
+        return origin:isLocal(instance)
+      end
+      self:_appendLog("Team Create: syncing only your edits; collaborators' edits stay in Studio")
+    else
+      self:_appendLog("Team Create: syncing every edit, including collaborators'")
+    end
+  end
+  applier:setLocalEditFilter(isLocalEdit)
   local sourceWatcher = SourceWatcher.new({
     log = logger,
+    isLocalEdit = isLocalEdit,
     hash = function(content)
       return applier:hash(content)
     end,

@@ -252,6 +252,7 @@ type self = {
 	-- minimal/test wirings, where the loud log line is the only signal.
 	onProjectRootMismatch: ((expected: string, got: string) -> ())?,
 	onProjectRootAccepted: ((root: string) -> ())?,
+	isLocalEdit: ((instance: Instance) -> boolean)?,
 	-- Fired with `ProjectOpened.daemon_id` — the daemon's stable per-project
 	-- identifier. The Widget keys this project's stored auth token on it, so a
 	-- plugin that connected through a manual Daemon URL (never having run a
@@ -319,6 +320,7 @@ function Applier.new(log: Log): Applier
 		projectRoot = nil :: string?,
 		onProjectRootMismatch = nil :: ((expected: string, got: string) -> ())?,
 		onProjectRootAccepted = nil :: ((root: string) -> ())?,
+		isLocalEdit = nil :: ((instance: Instance) -> boolean)?,
 		onDaemonId = nil :: ((daemonId: string) -> ())?,
 		pendingEditProbe = nil :: ((path: string) -> (string?, string?))?,
 		liveConnections = {} :: { RBXScriptConnection },
@@ -345,6 +347,10 @@ end
 
 function Applier.setProjectRootAcceptedHook(self: Applier, hook: ((root: string) -> ())?)
 	self.onProjectRootAccepted = hook
+end
+
+function Applier.setLocalEditFilter(self: Applier, filter: ((instance: Instance) -> boolean)?)
+	self.isLocalEdit = filter
 end
 
 function Applier.setExpectedProjectRoot(self: Applier, root: string?)
@@ -1736,6 +1742,11 @@ function Applier.startLiveWatcher(self: Applier)
 				else
 					self.log(`!! name collision at {path} (no hook wired)`)
 				end
+				return
+			end
+			local isLocalEdit = self.isLocalEdit
+			if isLocalEdit ~= nil and not isLocalEdit(desc) then
+				self.log(`{path} created by a collaborator, not written to disk`)
 				return
 			end
 			local hook = self.onStudioCreated

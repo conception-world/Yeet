@@ -22,6 +22,7 @@ type SettingsT = {
 	skipHttpEnabledCheck: boolean,
 	verboseLogging: boolean,
 	autoConfirmBulkSync: boolean,
+	teamCreateOnlyMyEdits: boolean,
 	daemonUrl: string,
 }
 
@@ -178,6 +179,13 @@ local function SettingsView(props: ViewProps)
 				value = s.autoConfirmBulkSync,
 				layoutOrder = 4,
 				onToggle = function(v) props.onChange("autoConfirmBulkSync", v) end,
+			}),
+			teamCreateOnlyMine = Roact.createElement(ToggleRow, {
+				label = "Team Create: sync only my edits",
+				description = "In Team Create, write only your own Studio edits to disk. Collaborators' edits stay in Studio and are logged. Changes from disk, like a git pull, still update Studio.",
+				value = s.teamCreateOnlyMyEdits,
+				layoutOrder = 5,
+				onToggle = function(v) props.onChange("teamCreateOnlyMyEdits", v) end,
 			}),
 		},
 	})
