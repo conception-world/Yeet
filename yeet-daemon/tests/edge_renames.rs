@@ -124,7 +124,6 @@ async fn case_only_rename_from_studio_renames_the_file_on_disk() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: case-insensitive name collision overwrites the sibling file"]
 async fn studio_siblings_differing_only_by_case_never_overwrite_each_other_on_disk() -> Result<()> {
     let ws = Workspace::with_text(&[("src/Keep.luau", "return 0")])?;
     let daemon = ws.start()?;
@@ -143,7 +142,6 @@ async fn studio_siblings_differing_only_by_case_never_overwrite_each_other_on_di
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: case collision cascades into a Studio delete"]
 async fn case_colliding_studio_siblings_are_never_deleted_in_studio_nor_lost_across_restart() -> Result<()> {
     let ws = Workspace::with_text(&[("src/Keep.luau", "return 0")])?;
     let mut daemon = ws.start()?;

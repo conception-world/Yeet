@@ -744,7 +744,7 @@ fn is_package_manager_dir(name: &str) -> bool {
     PACKAGE_MANAGER_DIR_NAMES.contains(&name)
 }
 
-fn sanitize_name(raw: &str) -> String {
+pub fn sanitize_name(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0')

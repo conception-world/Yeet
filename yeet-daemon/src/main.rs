@@ -1673,6 +1673,7 @@ async fn write_to_fs(
         }
     }
     let mut guard = state.write().await;
+    guard.claim_disk_name(path, None);
     // A10: a package key like `.../foo/init.lua` must land on the real file
     // `.../foo/src/init.lua`. Identity for every non-package path.
     let fs_rel = guard.fs_rel_for(path);
@@ -3383,6 +3384,7 @@ async fn handle_studio_renamed(
     }
 
     let mut guard = state.write().await;
+    guard.claim_disk_name(&new_path, Some(&old_path));
     // A10: map package keys back to their real on-disk files for the rename I/O;
     // the tree re-keying below still uses the collapsed (instance-shaped) paths.
     let old_abs = match resolve_inside(&guard.root, &guard.fs_rel_for(&old_path)) {

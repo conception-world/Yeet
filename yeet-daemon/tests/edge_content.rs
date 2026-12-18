@@ -175,7 +175,6 @@ async fn long_paths_over_260_chars_sync_both_ways() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: reserved device names written through the verbatim path"]
 async fn studio_script_named_con_is_rejected_or_escaped_not_written_as_a_device_name() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 1")])?;
     let daemon = ws.start()?;
@@ -193,7 +192,6 @@ async fn studio_script_named_con_is_rejected_or_escaped_not_written_as_a_device_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: colon in a name writes an NTFS alternate data stream"]
 async fn studio_script_name_with_a_colon_does_not_vanish_into_an_ntfs_stream() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 1")])?;
     let daemon = ws.start()?;
@@ -210,7 +208,6 @@ async fn studio_script_name_with_a_colon_does_not_vanish_into_an_ntfs_stream() -
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: backslash in a name splits into a folder and a phantom script"]
 async fn studio_script_name_with_a_backslash_does_not_spawn_a_phantom_second_script() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 1")])?;
     let daemon = ws.start()?;

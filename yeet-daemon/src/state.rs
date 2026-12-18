@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -231,6 +231,7 @@ pub struct ProjectState {
     /// changed, so a content-only edit never touches the file.
     pub sourcemap_tx: Option<mpsc::UnboundedSender<()>>,
     pub unreadable_files: HashMap<String, String>,
+    pub name_aliases: BTreeMap<String, String>,
 }
 
 pub type SharedState = Arc<RwLock<ProjectState>>;
@@ -287,6 +288,7 @@ impl ProjectState {
             package_remaps: Vec::new(),
             sourcemap_tx: None,
             unreadable_files: HashMap::new(),
+            name_aliases: load_name_aliases(root),
         };
         let persisted = match tree::load_base_tree(root) {
             Ok(persisted) => persisted,
@@ -747,7 +749,47 @@ impl ProjectState {
     /// file by the same instance-shaped path.
     pub fn relative(&self, abs: &Path) -> Option<String> {
         let rel = self.canonicalize_mount_case(self.rel_raw(abs)?);
-        Some(self.collapse_package_path(rel))
+        let rel = self.collapse_package_path(rel);
+        Some(
+            self.name_aliases
+                .iter()
+                .find(|(_, disk)| **disk == rel)
+                .map_or(rel, |(key, _)| key.clone()),
+        )
+    }
+
+    pub fn claim_disk_name(&mut self, key: &str, replacing: Option<&str>) {
+        let file = key.rsplit('/').next().unwrap_or(key);
+        if classify(file).is_none() || self.name_aliases.contains_key(key) || self.tree_fs.contains_key(key) {
+            return;
+        }
+        let portable: Vec<String> = key.split('/').map(portable_segment).collect();
+        let portable = portable.join("/");
+        let taken: HashSet<String> = self
+            .tree_fs
+            .keys()
+            .filter(|k| k.as_str() != key && Some(k.as_str()) != replacing)
+            .map(|k| self.name_aliases.get(k).unwrap_or(k).to_lowercase())
+            .collect();
+        let mut candidate = portable.clone();
+        if taken.contains(&candidate.to_lowercase()) {
+            let (dir, file) = portable.rsplit_once('/').unwrap_or(("", portable.as_str()));
+            let stem = classify(file).map_or(file.len(), |(name, _)| name.len());
+            let (stem, suffix) = file.split_at(stem);
+            let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+            candidate = (1..)
+                .map(|i| format!("{prefix}{stem}_{i}{suffix}"))
+                .find(|c| !taken.contains(&c.to_lowercase()))
+                .unwrap_or(portable);
+        }
+        if candidate == key {
+            return;
+        }
+        tracing::warn!(key = %key, disk = %candidate, "studio name is not a portable or unique file name; writing it under an escaped name");
+        self.name_aliases.insert(key.to_owned(), candidate);
+        if let Err(e) = save_name_aliases(&self.root, &self.name_aliases) {
+            tracing::warn!(error = ?e, "could not persist name aliases");
+        }
     }
 
     /// Rewrites a raw project-relative path's mount prefix to the casing
@@ -824,7 +866,7 @@ impl ProjectState {
     /// (A10 `wally-1`). Identity for non-package keys, so every existing write
     /// path is byte-for-byte unchanged.
     pub fn fs_rel_for(&self, key: &str) -> String {
-        fs_rel_with(&self.package_remaps, key)
+        fs_rel_with(&self.package_remaps, self.name_aliases.get(key).map_or(key, String::as_str))
     }
 
     pub fn is_under_mapping(&self, rel: &str) -> bool {
@@ -1094,6 +1136,34 @@ pub fn parse_meta_attributes(body: &str) -> Result<HashMap<String, SerializedPro
 /// session id only matters for the current daemon process; the file is a
 /// breadcrumb for `rg` debugging and tooling that wants to verify a
 /// reconnect attached to the right backend.
+fn portable_segment(segment: &str) -> String {
+    let rest = segment.trim_start_matches('.');
+    let clean = crate::syncback::sanitize_name(rest);
+    if rest.is_empty() || clean == rest {
+        segment.to_owned()
+    } else {
+        format!("{}{clean}", &segment[..segment.len() - rest.len()])
+    }
+}
+
+const NAME_ALIASES_FILE: &str = ".yeet/name-aliases.json";
+
+fn load_name_aliases(root: &Path) -> BTreeMap<String, String> {
+    std::fs::read(root.join(NAME_ALIASES_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_name_aliases(root: &Path, aliases: &BTreeMap<String, String>) -> Result<()> {
+    let path = root.join(NAME_ALIASES_FILE);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(aliases)?)
+        .with_context(|| format!("write {}", path.display()))
+}
+
 fn persist_session_id(root: &Path, id: &str) -> Result<()> {
     let path = root.join(SESSION_FILE);
     if let Some(dir) = path.parent() {
@@ -1107,6 +1177,42 @@ fn persist_session_id(root: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_disk_name_escapes_unportable_and_case_colliding_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"T","tree":{"ReplicatedStorage":{"$path":"src"}}}"#,
+        )
+        .expect("write project");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::write(root.join("src/Data.luau"), "return 1\n").expect("write Data");
+        let project = Project::load(&root.join("default.project.json")).expect("load project");
+        let mut state = ProjectState::bootstrap(root, project, false, false).expect("bootstrap");
+
+        for key in ["src/data.luau", "src/CON.server.luau", "src/Left\\Right.luau", "src/Gun: AK47.luau", "src/.pesde/Ok.luau", "src/Plain.luau", "src/Data.luau"] {
+            state.claim_disk_name(key, None);
+        }
+        let expected: BTreeMap<String, String> = [
+            ("src/data.luau", "src/data_1.luau"),
+            ("src/CON.server.luau", "src/_CON.server.luau"),
+            ("src/Left\\Right.luau", "src/Left_Right.luau"),
+            ("src/Gun: AK47.luau", "src/Gun_ AK47.luau"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert_eq!(state.name_aliases, expected);
+        assert_eq!(state.fs_rel_for("src/data.luau"), "src/data_1.luau");
+        assert_eq!(state.relative(&root.join("src/data_1.luau")).as_deref(), Some("src/data.luau"));
+        assert_eq!(load_name_aliases(root), expected);
+
+        state.name_aliases.clear();
+        state.claim_disk_name("src/data.luau", Some("src/Data.luau"));
+        assert!(state.name_aliases.is_empty(), "a case-only rename must keep the plain name");
+    }
 
     #[test]
     fn encode_preserving_line_endings_keeps_untouched_lines() {
