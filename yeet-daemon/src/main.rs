@@ -5490,6 +5490,7 @@ async fn start_bulk_sync_preview(
         let mut count_studio_only = 0usize;
         let mut count_ide_only = 0usize;
         let mut count_in_sync = 0usize;
+        let mut agreed: Vec<(String, TreeEntry)> = Vec::new();
         for path in &paths {
             let studio = guard.tree_studio.get(*path);
             let fs = guard.tree_fs.get(*path);
@@ -5505,6 +5506,9 @@ async fn start_bulk_sync_preview(
                         });
                     } else {
                         count_in_sync += 1;
+                        if guard.tree_base.get(*path).map(|b| &b.sha256) != Some(&f.sha256) {
+                            agreed.push(((*path).clone(), f.clone()));
+                        }
                     }
                 }
                 (Some(s), None) => {
@@ -5543,6 +5547,13 @@ async fn start_bulk_sync_preview(
         guard
             .pending_bulk_sync
             .insert(request_id.clone(), direction_label.to_owned());
+        if !agreed.is_empty() {
+            for (path, entry) in agreed {
+                guard.pending_applies.remove(&path);
+                guard.tree_base.insert(path, entry);
+            }
+            persist_base(&guard)?;
+        }
         (request_id, direction_wire, entries)
     };
     broadcast_server_msg(

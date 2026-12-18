@@ -49,7 +49,6 @@ async fn a_non_utf8_script_on_disk_does_not_stop_the_daemon_from_starting() -> R
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: stale base after restart raises a false conflict"]
 async fn killing_the_daemon_before_the_plugin_acks_does_not_cause_a_false_conflict_after_restart() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "local speed = 1\nreturn speed\n")])?;
     let mut daemon = ws.start()?;
