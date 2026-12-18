@@ -367,9 +367,9 @@ end
 
 local function WidgetView(props: ViewProps)
   local dotColor: Color3
-  if props.connected then
+  if props.connected and not props.paused then
     dotColor = theme.colors.accentAccept
-  elseif props.connecting then
+  elseif props.connected or props.connecting then
     dotColor = theme.colors.accentWarning
   else
     dotColor = theme.colors.textMuted
@@ -384,7 +384,9 @@ local function WidgetView(props: ViewProps)
   })
 
   local statusText: string
-  if props.connected then
+  if props.connected and props.paused then
+    statusText = "Paused: Studio and disk are not syncing"
+  elseif props.connected then
     statusText = "Connected"
   elseif props.connecting then
     statusText = "Connecting…"
@@ -1877,12 +1879,19 @@ function Widget._onConnectPressed(self: Widget)
       -- Pause suppresses incoming DataModel mutations. Other message
       -- kinds (project_opened/resumed/conflict_detected/bulk_sync_*)
       -- still flow through so the dock UI keeps working — only the
-      -- "apply this content to a Studio script" frames are dropped.
+      -- "apply this content to a Studio script" frames are refused with
+      -- `file_apply_failed`, so the daemon does not count them as applied.
       -- The user clicking Resume forces a reconnect so the daemon's
       -- pending_deltas replays whatever we missed.
       if self.paused then
         local kind = payload and payload.type
-        if kind == "file_changed" or kind == "file_created" or kind == "file_deleted" then
+        if kind == "file_changed" or kind == "file_created" or kind == "file_deleted" or kind == "file_renamed" then
+          local path = if kind == "file_renamed" then payload.new_path else payload.path
+          local current = self.connection
+          if current ~= nil and typeof(path) == "string" then
+            current:send({ type = "file_apply_failed", path = path, reason = "sync paused in Studio" })
+          end
+          self:_appendLog(`paused: not applied {tostring(path)} (resume to catch up)`)
           return
         end
       end
@@ -1938,16 +1947,16 @@ function Widget._onBulkSyncPreview(self: Widget, payload: Payload)
   end
   local typedEntries: { BulkSyncPreviewEntry } = entries :: any
   self.previewWaitGen += 1
-  local current = self.connection
-  if current ~= nil and #typedEntries == 0 then
-    current:send({ type = "bulk_sync_cancel", request_id = requestId })
+  local live = self.connection
+  if live ~= nil and #typedEntries == 0 then
+    live:send({ type = "bulk_sync_cancel", request_id = requestId })
     self:_appendLog("sync preview: Studio and disk already match")
     return
   end
-  if current ~= nil and self.settings.autoConfirmBulkSync then
+  if live ~= nil and self.settings.autoConfirmBulkSync then
     local resolutions = BulkSyncChoices.autoResolutions(typedEntries :: any)
     if resolutions ~= nil then
-      current:send({
+      live:send({
         type = "bulk_sync_confirm",
         request_id = requestId,
         resolutions = resolutions,
