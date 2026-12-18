@@ -277,8 +277,8 @@ async fn escaped_studio_names_stay_consistent_in_the_sourcemap_folders_renames_a
     plugin.delete("src/CON.luau").await?;
     plugin.pump(Duration::from_millis(300), Duration::from_secs(2)).await;
     let aliases = || ws.read(".yeet/name-aliases.json").unwrap_or_default();
-    let pruned = eventually(Duration::from_secs(2), || !aliases().contains("src/CON.luau")).await;
-    assert!(pruned.is_some(), "alias of a deleted script is never pruned: {}", aliases());
+    plugin.pump(Duration::from_millis(300), Duration::from_millis(800)).await;
+    assert!(aliases().contains("src/CON.luau"), "alias of a deleted script must survive for when the file comes back: {}", aliases());
     let phantoms: Vec<String> = plugin
         .frames
         .iter()

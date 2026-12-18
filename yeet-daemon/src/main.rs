@@ -27,7 +27,7 @@ use yeet_daemon::merge::{
 };
 use yeet_daemon::project::Project;
 use yeet_daemon::protocol::{
-    BulkSyncAction, BulkSyncDirection, BulkSyncEntry, BulkSyncEntryStatus, BulkSyncFailure,
+    BulkSyncAction, BulkSyncDirection, BulkSyncEntry, BulkSyncEntryStatus, BulkSyncFailure, ChangedSide,
     BulkSyncResolution, ClientMsg, FileConflictView, FileResolution, FileSnapshot, ScriptKind,
     SerializedInstance, ServerMsg, StudioFileSnapshot, SyncErrorKind, SyncbackMode,
     SyncbackTemplate, classify, is_init_filename,
@@ -2996,9 +2996,6 @@ async fn base_persister(state: SharedState) {
     loop {
         tokio::time::sleep(BASE_PERSIST_INTERVAL).await;
         flush_base(&state).await;
-        if state.read().await.has_stale_aliases() {
-            state.write().await.prune_aliases();
-        }
     }
 }
 
@@ -5799,6 +5796,7 @@ async fn start_bulk_sync_preview(
         let request_id = uuid::Uuid::new_v4().to_string();
         let direction_label = direction.label();
         let direction_wire = direction.to_wire();
+        let ambiguous_names = guard.pair_escaped_names();
         let mut paths: HashSet<&String> = HashSet::new();
         paths.extend(guard.tree_studio.keys());
         paths.extend(guard.tree_fs.keys());
@@ -5822,7 +5820,12 @@ async fn start_bulk_sync_preview(
             }
             let base_confirmed = !studio_empty && (studio_holds_base || !guard.unconfirmed_base.contains(*path));
             match BulkSyncEntry::new((*path).clone(), studio, fs, base, base_confirmed) {
-                Some(entry) => {
+                Some(mut entry) => {
+                    if ambiguous_names.contains(*path) {
+                        entry.changed_side = ChangedSide::Unknown;
+                        entry.suggested_action = None;
+                        entry.conflict = true;
+                    }
                     match entry.status {
                         BulkSyncEntryStatus::Modified => count_modified += 1,
                         BulkSyncEntryStatus::StudioOnly => count_studio_only += 1,

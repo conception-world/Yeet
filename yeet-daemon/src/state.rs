@@ -347,7 +347,6 @@ impl ProjectState {
         let has_base = persisted.is_some();
         state.tree_base = persisted.unwrap_or_default();
         state.rescan_fs()?;
-        state.prune_aliases();
         if !has_base {
             // First run: trust whatever's on disk as the canonical base.
             state.tree_base.clone_from(&state.tree_fs);
@@ -888,26 +887,109 @@ impl ProjectState {
 
     fn alias_is_live(&self, key: &str) -> bool {
         self.tree_fs.contains_key(key)
+            || self.tree_studio.contains_key(key)
             || self.tree_base.contains_key(key)
             || self.pending_applies.contains_key(key)
             || self.fs_removed_pending.contains_key(key)
     }
 
-    pub fn has_stale_aliases(&self) -> bool {
-        self.name_aliases.keys().any(|k| !self.alias_is_live(k))
+    fn release_disk_name(&mut self, key: &str, disk: &str) -> bool {
+        let folded = disk.to_lowercase();
+        let disk_segs: Vec<&str> = folded.split('/').collect();
+        let key_segs: Vec<&str> = key.split('/').collect();
+        let stale: Vec<String> = self
+            .name_aliases
+            .iter()
+            .filter(|(k, d)| {
+                let d = d.to_lowercase();
+                let depth = d.split('/').zip(&disk_segs).take_while(|(a, b)| a == *b).count();
+                depth > 0
+                    && k.split('/').take(depth).ne(key_segs.iter().copied().take(depth))
+                    && !self.alias_is_live(k)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &stale {
+            self.name_aliases.remove(k);
+        }
+        !stale.is_empty()
     }
 
-    pub fn prune_aliases(&mut self) {
-        if !self.has_stale_aliases() {
-            return;
+    pub fn pair_escaped_names(&mut self) -> HashSet<String> {
+        let studio_only: Vec<String> =
+            self.tree_studio.keys().filter(|k| !self.tree_fs.contains_key(*k)).cloned().collect();
+        let ide_only: Vec<String> = self
+            .tree_fs
+            .keys()
+            .filter(|k| !self.tree_studio.contains_key(*k) && !self.name_aliases.contains_key(*k))
+            .cloned()
+            .collect();
+        if studio_only.is_empty() || ide_only.is_empty() {
+            return HashSet::new();
         }
-        let stale: Vec<String> = self.name_aliases.keys().filter(|k| !self.alias_is_live(k)).cloned().collect();
-        for key in stale {
-            self.name_aliases.remove(&key);
+        let mut fs_prefixes: HashSet<String> = HashSet::new();
+        for key in self.tree_fs.keys() {
+            let lower = key.to_lowercase();
+            let mut end = 0;
+            for seg in lower.split('/') {
+                end += seg.len();
+                fs_prefixes.insert(lower[..end].to_owned());
+                end += 1;
+            }
         }
-        if let Err(e) = save_name_aliases(&self.root, &self.name_aliases) {
-            tracing::warn!(error = ?e, "could not persist name aliases");
+        let mut by_lookup: HashMap<String, Vec<&str>> = HashMap::new();
+        for d in &ide_only {
+            let lower = d.to_lowercase();
+            let stripped = lower.split('/').map(strip_collision_suffix).collect::<Vec<_>>().join("/");
+            if stripped != lower {
+                by_lookup.entry(stripped).or_default().push(d);
+            }
+            by_lookup.entry(lower).or_default().push(d);
         }
+        let mut matches: Vec<(String, String)> = Vec::new();
+        for s in &studio_only {
+            let portable: Vec<String> = s.split('/').map(portable_segment).collect();
+            let Some(found) = by_lookup.get(&portable.join("/").to_lowercase()) else { continue };
+            for d in found {
+                if escaped_from(&portable, d, &fs_prefixes) && !matches.iter().any(|(ms, md)| ms == s && md == d) {
+                    matches.push((s.clone(), (*d).to_owned()));
+                }
+            }
+        }
+        let count = |pick: fn(&(String, String)) -> &String, v: &String| matches.iter().filter(|m| pick(m) == v).count();
+        let mut ambiguous = HashSet::new();
+        let mut paired = false;
+        for (s, d) in &matches {
+            if count(|m| &m.0, s) != 1 || count(|m| &m.1, d) != 1 {
+                ambiguous.insert(s.clone());
+                ambiguous.insert(d.clone());
+                continue;
+            }
+            tracing::info!(studio = %s, disk = %d, "paired an escaped disk name with its Studio script");
+            for tree in [&mut self.tree_fs, &mut self.tree_base] {
+                if let Some(e) = tree.remove(d) {
+                    tree.insert(s.clone(), e);
+                }
+            }
+            if let Some(m) = self.meta.remove(d) {
+                self.meta.insert(s.clone(), m);
+            }
+            if let Some(a) = self.meta_attributes.remove(d) {
+                self.meta_attributes.insert(s.clone(), a);
+            }
+            if self.unconfirmed_base.remove(d) {
+                self.unconfirmed_base.insert(s.clone());
+            }
+            self.name_aliases.insert(s.clone(), d.clone());
+            paired = true;
+        }
+        if paired {
+            self.mark_sourcemap_dirty();
+            if let Err(e) = save_name_aliases(&self.root, &self.name_aliases) {
+                tracing::warn!(error = ?e, "could not persist name aliases");
+            }
+        }
+        ambiguous
     }
 
     pub fn claim_disk_name(&mut self, key: &str, replacing: Option<&str>) {
@@ -967,7 +1049,11 @@ impl ProjectState {
                 .find(|c| !taken.contains(&c.to_lowercase()))
                 .unwrap_or(portable);
         }
+        let released = self.release_disk_name(key, &candidate);
         if candidate == key {
+            if released && let Err(e) = save_name_aliases(&self.root, &self.name_aliases) {
+                tracing::warn!(error = ?e, "could not persist name aliases");
+            }
             return;
         }
         tracing::warn!(key = %key, disk = %candidate, "studio name is not a portable or unique file name; writing it under an escaped name");
@@ -1320,10 +1406,6 @@ pub fn parse_meta_attributes(body: &str) -> Result<HashMap<String, SerializedPro
     Ok(parsed.attributes.unwrap_or_default())
 }
 
-/// Writes `id` to `<root>/.yeet/session.json`. Failure is non-fatal — the
-/// session id only matters for the current daemon process; the file is a
-/// breadcrumb for `rg` debugging and tooling that wants to verify a
-/// reconnect attached to the right backend.
 fn portable_segment(segment: &str) -> String {
     let rest = segment.trim_start_matches('.');
     let clean = crate::syncback::sanitize_name(rest);
@@ -1332,6 +1414,37 @@ fn portable_segment(segment: &str) -> String {
     } else {
         format!("{}{clean}", &segment[..segment.len() - rest.len()])
     }
+}
+
+fn strip_collision_suffix(segment: &str) -> String {
+    let (stem, ext) = match classify(segment) {
+        Some((name, _)) => segment.split_at(name.len()),
+        None => (segment, ""),
+    };
+    match stem.rsplit_once('_') {
+        Some((base, n)) if !base.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => format!("{base}{ext}"),
+        _ => segment.to_owned(),
+    }
+}
+
+fn escaped_from(portable: &[String], disk: &str, fs_prefixes: &HashSet<String>) -> bool {
+    let disk_segs: Vec<&str> = disk.split('/').collect();
+    if disk_segs.len() != portable.len() {
+        return false;
+    }
+    let mut prefix = String::new();
+    for (p, d) in portable.iter().zip(&disk_segs) {
+        let wanted = format!("{prefix}{}", p.to_lowercase());
+        let ok = *d == p.as_str()
+            || (strip_collision_suffix(&d.to_lowercase()) == p.to_lowercase()
+                && *d != p.as_str()
+                && fs_prefixes.contains(&wanted));
+        if !ok {
+            return false;
+        }
+        prefix = format!("{prefix}{}/", d.to_lowercase());
+    }
+    true
 }
 
 const NAME_ALIASES_FILE: &str = ".yeet/name-aliases.json";
@@ -1372,6 +1485,10 @@ fn save_name_aliases(root: &Path, aliases: &BTreeMap<String, String>) -> Result<
         .with_context(|| format!("write {}", path.display()))
 }
 
+/// Writes `id` to `<root>/.yeet/session.json`. Failure is non-fatal — the
+/// session id only matters for the current daemon process; the file is a
+/// breadcrumb for `rg` debugging and tooling that wants to verify a
+/// reconnect attached to the right backend.
 fn persist_session_id(root: &Path, id: &str) -> Result<()> {
     let path = root.join(SESSION_FILE);
     if let Some(dir) = path.parent() {
@@ -1532,9 +1649,10 @@ mod tests {
         assert_eq!(state.relative(&root.join("src/_AUX/Child.luau")).as_deref(), Some("src/AUX/Child.luau"));
 
         state.tree_fs.remove("src/CON/A.luau");
-        state.prune_aliases();
-        assert!(!state.name_aliases.contains_key("src/CON/A.luau"), "a gone key keeps no alias");
-        assert!(!load_name_aliases(root).contains_key("src/CON/A.luau"), "pruning is persisted");
+        assert_eq!(state.relative(&root.join("src/_CON/A.luau")).as_deref(), Some("src/CON/A.luau"), "a gone key keeps its alias for when the file comes back");
+        assert_eq!(claim(&mut state, "src/_CON/A.luau", None), "src/_CON/A.luau");
+        assert!(!state.name_aliases.contains_key("src/CON/A.luau"), "a new owner of the disk name releases the old alias");
+        assert!(!load_name_aliases(root).contains_key("src/CON/A.luau"), "the release is persisted");
         assert_eq!(state.relative(&root.join("src/_CON/A.luau")).as_deref(), Some("src/_CON/A.luau"));
         assert!(state.name_aliases.contains_key("src/data/B.luau"), "a live key keeps its alias");
     }
