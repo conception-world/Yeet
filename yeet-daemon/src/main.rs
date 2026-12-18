@@ -1544,12 +1544,20 @@ async fn reconcile_path(
 ) -> Result<()> {
     let (outcome, has_pending) = {
         let guard = state.read().await;
-        let outcome = merge_file(
-            path,
-            guard.tree_base.get(path),
-            guard.tree_studio.get(path),
-            guard.tree_fs.get(path),
-        );
+        let outcome = match guard.pending_applies.get(path) {
+            Some(in_flight) => merge_file(
+                path,
+                in_flight.entry.as_ref(),
+                in_flight.entry.as_ref(),
+                guard.tree_fs.get(path),
+            ),
+            None => merge_file(
+                path,
+                guard.tree_base.get(path),
+                guard.tree_studio.get(path),
+                guard.tree_fs.get(path),
+            ),
+        };
         (outcome, guard.pending_conflicts.contains_key(path))
     };
     // A2/race-1: while a conflict for `path` is awaiting the user's
@@ -2261,7 +2269,10 @@ async fn push_to_studio(
         content: content.clone(),
         sha256: sha.clone(),
     };
-    let existed = guard.tree_studio.contains_key(path);
+    let existed = match guard.pending_applies.get(path) {
+        Some(in_flight) => in_flight.entry.is_some(),
+        None => guard.tree_studio.contains_key(path),
+    };
     // A4/M14 apply-ACK: do NOT advance tree_studio/tree_base here. Record the
     // push as a pending apply and let `handle_file_applied` move the trees once
     // the plugin confirms it actually mutated the DataModel. Advancing
@@ -2407,6 +2418,7 @@ async fn handle_file_applied(
     state: &SharedState,
     path: String,
     sha256: String,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
 ) -> Result<()> {
     let mut guard = state.write().await;
     let Some(pending) = guard.pending_applies.get(&path) else {
@@ -2429,6 +2441,8 @@ async fn handle_file_applied(
     // drop the path for a confirmed delete), then persist the base tree.
     let entry = pending.entry.clone();
     guard.pending_applies.remove(&path);
+    let disk_moved_on =
+        guard.tree_fs.get(&path).map(|e| e.sha256.as_str()) != entry.as_ref().map(|e| e.sha256.as_str());
     match entry {
         Some(e) => {
             guard.tree_studio.insert(path.clone(), e.clone());
@@ -2440,7 +2454,11 @@ async fn handle_file_applied(
         }
     }
     persist_base(&guard)?;
+    drop(guard);
     debug!(path = %path, "apply confirmed by plugin; tree_base advanced");
+    if disk_moved_on {
+        return reconcile_path(state, &path, bcast_tx).await;
+    }
     Ok(())
 }
 
@@ -5953,7 +5971,7 @@ async fn dispatch_client_frame(
         ClientMsg::FileApplied { path, sha256 } => {
             // A4/M14 apply-ACK: the plugin confirmed applying a Studio-direction
             // push. Advance tree_base/tree_studio now that both sides agree.
-            handle_file_applied(state, path, sha256).await
+            handle_file_applied(state, path, sha256, bcast_tx).await
         }
         ClientMsg::FileApplyFailed { path, reason } => {
             // A4/M14 apply-NAK: Studio could not apply. Drop the pending apply
@@ -7151,7 +7169,7 @@ mod bulk_tests {
     /// trees must drive the ACK the same way a live plugin would.
     async fn ack(env: &Env, path: &str, content: &str) {
         let sha = yeet_daemon::state::sha256_hex(content.as_bytes());
-        handle_file_applied(&env.state, path.to_owned(), sha)
+        handle_file_applied(&env.state, path.to_owned(), sha, &env.bcast_tx)
             .await
             .expect("apply ack");
     }
@@ -7559,12 +7577,14 @@ mod fs_removed_pending_tests {
     /// `tree_studio` only advance once the plugin confirms the apply. Tests that
     /// assert the advanced trees drive the ACK the same way a live plugin would.
     async fn ack(state: &SharedState, path: &str, content: &str) {
-        handle_file_applied(state, path.to_owned(), sha256_hex(content.as_bytes()))
+        let (bcast_tx, _) = broadcast::channel(16);
+        handle_file_applied(state, path.to_owned(), sha256_hex(content.as_bytes()), &bcast_tx)
             .await
             .expect("apply ack");
     }
     async fn ack_delete(state: &SharedState, path: &str) {
-        handle_file_applied(state, path.to_owned(), String::new())
+        let (bcast_tx, _) = broadcast::channel(16);
+        handle_file_applied(state, path.to_owned(), String::new(), &bcast_tx)
             .await
             .expect("apply ack (delete)");
     }
@@ -9132,6 +9152,14 @@ mod apply_ack_tests {
     }
 
     async fn push(env: &Env, path: &str, content: &str) {
+        env.state.write().await.tree_fs.insert(
+            path.to_owned(),
+            yeet_daemon::tree::TreeEntry {
+                kind: ScriptKind::ModuleScript,
+                content: content.to_owned(),
+                sha256: sha256_hex(content.as_bytes()),
+            },
+        );
         push_to_studio(
             &env.state,
             path,
@@ -9180,7 +9208,7 @@ mod apply_ack_tests {
         }
 
         // ACK: both sides advance to the confirmed content, pending clears.
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"), &env.bcast_tx)
             .await
             .expect("ack");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("new"));
@@ -9193,14 +9221,14 @@ mod apply_ack_tests {
         let path = "src/Foo.luau";
         let env = make_env(&[(path, "old")]).await;
         push(&env, path, "new").await;
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"), &env.bcast_tx)
             .await
             .expect("ack");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("new"));
 
         // A duplicate/late ACK for the same push is a no-op: pending already
         // cleared, so nothing is re-applied and base stays put.
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"), &env.bcast_tx)
             .await
             .expect("dup ack");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("new"));
@@ -9288,7 +9316,7 @@ mod apply_ack_tests {
 
         // The plugin ACKs the OLD push. Its sha no longer matches the pending,
         // so it must be ignored — advancing to v1 would clobber the v2 intent.
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"v1"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"v1"), &env.bcast_tx)
             .await
             .expect("stale ack");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
@@ -9301,7 +9329,7 @@ mod apply_ack_tests {
         }
 
         // The ACK that matches the current push advances base to v2.
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"v2"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"v2"), &env.bcast_tx)
             .await
             .expect("current ack");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("v2"));
@@ -9313,6 +9341,7 @@ mod apply_ack_tests {
     async fn delete_holds_base_until_ack() {
         let path = "src/Foo.luau";
         let env = make_env(&[(path, "old")]).await;
+        env.state.write().await.tree_fs.remove(path);
         delete_on_studio(&env.state, path, &env.bcast_tx)
             .await
             .expect("delete_on_studio");
@@ -9328,7 +9357,7 @@ mod apply_ack_tests {
         }
 
         // ACK (empty sha for a delete): both trees drop the path.
-        handle_file_applied(&env.state, path.to_owned(), String::new())
+        handle_file_applied(&env.state, path.to_owned(), String::new(), &env.bcast_tx)
             .await
             .expect("ack delete");
         let g = env.state.read().await;
@@ -9390,7 +9419,7 @@ mod apply_ack_tests {
 
         // A late, now-stale ACK for the original push must NOT advance base to
         // "disknew" (which would be the swallow-1 cascade).
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"disknew"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"disknew"), &env.bcast_tx)
             .await
             .expect("late stale ack");
         assert_eq!(

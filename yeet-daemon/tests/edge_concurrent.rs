@@ -328,7 +328,6 @@ async fn resume_hello_snapshot_carrying_an_offline_studio_edit_reaches_disk() ->
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: merge ignores in-flight applies and the ACK never re-reconciles"]
 async fn disk_revert_before_the_plugin_acks_the_previous_push_still_reaches_the_plugin() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "v0\n")])?;
     let daemon = ws.start()?;
@@ -350,7 +349,6 @@ async fn disk_revert_before_the_plugin_acks_the_previous_push_still_reaches_the_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: merge ignores in-flight applies and the ACK never re-reconciles"]
 async fn disk_delete_then_recreate_inside_the_apply_ack_window_keeps_the_script_in_studio() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "return 'a'\n")])?;
     let daemon = ws.start()?;

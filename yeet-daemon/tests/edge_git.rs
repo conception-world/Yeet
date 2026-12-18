@@ -108,7 +108,6 @@ async fn checkout_storm_of_1000_files_in_a_2200_script_project_converges_within_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: dropped ACKs plus in-flight apply race leave Studio on the old branch"]
 async fn real_git_checkout_to_a_branch_and_back_keeps_plugin_equal_to_disk() -> Result<()> {
     let _serial = common::edge::serial();
     let ws = project(400)?;
