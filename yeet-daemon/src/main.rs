@@ -27,7 +27,7 @@ use yeet_daemon::merge::{
 };
 use yeet_daemon::project::Project;
 use yeet_daemon::protocol::{
-    BulkSyncAction, BulkSyncDirection, BulkSyncEntry, BulkSyncEntryStatus, BulkSyncFailure,
+    BulkSyncAction, BulkSyncDirection, BulkSyncEntry, BulkSyncEntryStatus, BulkSyncFailure, ChangedSide,
     BulkSyncResolution, ClientMsg, FileConflictView, FileResolution, FileSnapshot, ScriptKind,
     SerializedInstance, ServerMsg, StudioFileSnapshot, SyncErrorKind, SyncbackMode,
     SyncbackTemplate, classify, is_init_filename,
@@ -36,7 +36,7 @@ use yeet_daemon::registry;
 use yeet_daemon::sourcemap;
 use yeet_daemon::state::{
     FileMeta, FsRemovedPending, PendingApply, ProjectState, SharedState, encode_for_disk,
-    is_meta_file, normalize_from_disk, resolve_inside, sha256_hex,
+    encode_preserving_line_endings, is_meta_file, normalize_from_disk, resolve_inside, sha256_hex,
 };
 use yeet_daemon::syncback::{self, SyncbackOptions, SyncbackSession, SyncbackSessions};
 use yeet_daemon::tree::{self, TreeEntry};
@@ -119,14 +119,10 @@ const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// signal is "did the bootstrap-sized message actually fit?", not raw frame
 /// counts.
 const WS_LARGE_FRAME_LOG_BYTES: usize = 1024 * 1024;
-/// Per-connection inbound frame rate cap in messages per second. Healthy
-/// usage tops out around the SourceWatcher's 5 Hz debounce per file × a
-/// handful of concurrently-edited files; the cap leaves >10× headroom and
-/// just protects against a buggy or compromised client flooding the
-/// daemon's main loop with parse work. Sized in tokens so a brief burst
-/// (e.g. opening a place spams 50 FileChanged echoes) doesn't trip it.
-const RATE_LIMIT_CAPACITY: f64 = 100.0;
-const RATE_LIMIT_PER_SEC: f64 = 100.0;
+/// Per-connection inbound frame rate cap in messages per second. Above it
+/// the reader is throttled (back-pressure), frames are never dropped.
+const RATE_LIMIT_CAPACITY: f64 = 2000.0;
+const RATE_LIMIT_PER_SEC: f64 = 2000.0;
 /// Wall-clock window after which a connection that has neither read nor
 /// written anything is considered dead and dropped. The plugin's heartbeat
 /// (T2.1, ping every 30s) keeps a healthy session well inside this window;
@@ -139,17 +135,16 @@ const WS_IDLE_TIMEOUT_SECS: u64 = 600;
 /// timer on a per-second tick.
 const WS_IDLE_CHECK_SECS: u64 = 30;
 /// A4 apply-ACK: how long a Studio-direction push (recorded in
-/// `pending_applies`) may wait for the plugin's `FileApplied` before the
-/// old-plugin timeout fallback advances `tree_base`/`tree_studio` anyway. A
-/// current plugin ACKs within a round-trip (milliseconds on loopback), so this
-/// only ever fires for a pre-A4 plugin that never learned to ACK, or a genuinely
-/// lost frame — in which case restoring the legacy "advance on broadcast"
-/// behaviour after a delay is safer than wedging the path forever.
+/// `pending_applies`) may wait for the plugin's `FileApplied` before
+/// `sweep_pending_applies` re-pushes it (up to `MAX_APPLY_ATTEMPTS`, then a
+/// `SyncError`). `tree_base` never advances without a real ACK.
 const APPLY_ACK_TIMEOUT_SECS: u64 = 8;
 /// How often `run_plugin_session` sweeps `pending_applies` for entries past
 /// `APPLY_ACK_TIMEOUT_SECS`. Kept short (relative to the idle check) so the
 /// fallback latency for an old plugin is bounded to a few seconds.
 const APPLY_SWEEP_CHECK_SECS: u64 = 2;
+const NAK_RETRY_SECS: u64 = 1;
+const MAX_APPLY_ATTEMPTS: u32 = 3;
 /// Minimum plugin/extension `Hello { version }` value the daemon will accept.
 /// Compared via `semver::Version`, NOT lexicographically.
 ///
@@ -194,6 +189,10 @@ const FS_RENAME_PAIR_TTL: Duration = Duration::from_millis(250);
 /// into a single `sourcemap.json` rewrite (M1). Long enough to swallow a burst,
 /// short enough that the LSP sees a fresh map within a fraction of a second.
 const SOURCEMAP_DEBOUNCE: Duration = Duration::from_millis(300);
+const BASE_PERSIST_INTERVAL: Duration = Duration::from_millis(250);
+const STARTUP_PROGRESS_EVERY: Duration = Duration::from_secs(1);
+const SHUTDOWN_QUIET: Duration = Duration::from_millis(200);
+const SHUTDOWN_DRAIN: Duration = Duration::from_millis(1500);
 
 struct CliArgs {
     project_root: PathBuf,
@@ -227,6 +226,7 @@ struct CliArgs {
     /// (`sourcemap::is_foreign`) already protects a map Yeet did not write, so
     /// this flag is for users who want the feature off outright.
     no_sourcemap: bool,
+    editor: Option<String>,
 }
 
 #[tokio::main]
@@ -243,6 +243,30 @@ async fn main() -> Result<()> {
         "yeet-daemon starting"
     );
     let args = parse_args()?;
+    let _root_lock = lock_project_root(&args.project_root)?;
+    let yeet_ignore = args.project_root.join(".yeet").join(".gitignore");
+    if !yeet_ignore.exists()
+        && let Err(e) = std::fs::write(&yeet_ignore, "*\n")
+    {
+        warn!(error = %e, "could not write .yeet/.gitignore");
+    }
+    let pruned = yeet_daemon::backup::prune(&args.project_root, yeet_daemon::backup::MAX_AGE);
+    if pruned > 0 {
+        info!(pruned, "removed backups older than 7 days");
+    }
+    let scanning = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let progress = {
+        let scanning = scanning.clone();
+        std::thread::spawn(move || {
+            while scanning.load(std::sync::atomic::Ordering::Acquire) {
+                println!(
+                    "yeet-progress: scanned {} files",
+                    yeet_daemon::state::SCANNED.load(std::sync::atomic::Ordering::Relaxed)
+                );
+                std::thread::park_timeout(STARTUP_PROGRESS_EVERY);
+            }
+        })
+    };
     info!(
         root = %args.project_root.display(),
         debug_echo = args.debug_echo,
@@ -336,11 +360,14 @@ async fn main() -> Result<()> {
         info!("--no-sourcemap: sourcemap.json will not be generated or maintained");
         None
     } else {
-        match sourcemap::write_sourcemap(
+        match sourcemap::write_value(
             &state_inner.root,
-            &state_inner.project,
-            &state_inner.tree_fs,
-            &state_inner.package_remaps,
+            &sourcemap::build_sourcemap_aliased(
+                &state_inner.project,
+                &state_inner.tree_fs,
+                &state_inner.package_remaps,
+                &state_inner.name_aliases,
+            ),
         ) {
             Ok(sourcemap::WriteOutcome::Wrote) => bootstrap_wrote = true,
             Ok(sourcemap::WriteOutcome::SkippedForeign) => {
@@ -416,18 +443,10 @@ async fn main() -> Result<()> {
     let (bcast_tx, _) = broadcast::channel::<Arc<ServerMsg>>(BROADCAST_CAPACITY);
 
     tokio::spawn(event_pump(state.clone(), fs_rx, bcast_tx.clone()));
+    tokio::spawn(base_persister(state.clone()));
     if let Some(sourcemap_rx) = sourcemap_rx {
         tokio::spawn(sourcemap_writer(state.clone(), sourcemap_rx, sourcemap_sig));
     }
-
-    // Give the watcher's 100ms debounce + event_pump a moment to drain any
-    // events that fired during the scan/sweep window above. Without this,
-    // a plugin that auto-connects the instant the listener binds can race
-    // ahead of the in-flight events and read a still-stale `tree_fs`. The
-    // 400ms budget covers DEBOUNCE (100ms) + a couple of round-trips
-    // through event_pump for typical project sizes; on a fresh daemon
-    // start the user is rarely waiting on this.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
     let sessions: Arc<Mutex<SyncbackSessions>> = Arc::new(Mutex::new(SyncbackSessions::default()));
 
@@ -459,6 +478,9 @@ async fn main() -> Result<()> {
     // extension already scrapes from stdout. With the port no longer a
     // constant, this is how the extension learns where its own daemon landed —
     // no probing, no new channel. Printed after the bind so the number is real.
+    scanning.store(false, std::sync::atomic::Ordering::Release);
+    progress.thread().unpark();
+    let _ = progress.join();
     if let Some(addr) = local_addr {
         println!("yeet-port: {}", addr.port());
     }
@@ -471,13 +493,9 @@ async fn main() -> Result<()> {
     // docs): the plugin finds daemons by scanning ports and never reads this
     // file, so a home directory we cannot locate or write must not stop the
     // daemon from serving.
-    let registry_entry = local_addr.map(|addr| {
-        registry::entry_for(
-            &args.project_root,
-            &project_name,
-            addr.port(),
-            env!("CARGO_PKG_VERSION"),
-        )
+    let registry_entry = local_addr.map(|addr| registry::Entry {
+        editor: args.editor.clone(),
+        ..registry::entry_for(&args.project_root, &project_name, addr.port(), env!("CARGO_PKG_VERSION"))
     });
     let registration = registry_entry.clone().map(|entry| {
         tokio::task::spawn_blocking(move || match registry::register(&entry) {
@@ -505,7 +523,7 @@ async fn main() -> Result<()> {
     let result = tokio::select! {
         res = accept_loop(
             listener,
-            state,
+            state.clone(),
             sessions,
             bcast_tx,
             enforce_loopback_host,
@@ -520,6 +538,8 @@ async fn main() -> Result<()> {
         () = SHUTDOWN.notified() => Ok(()),
     };
 
+    drain_for_shutdown(&state).await;
+
     // Clean exit: drop our row. A SIGKILL, a panic, or a force-quit skips this
     // entirely, which is exactly why readers prune by probing the port rather
     // than trusting the file to be accurate.
@@ -533,6 +553,35 @@ async fn main() -> Result<()> {
     }
 
     result
+}
+
+fn lock_project_root(root: &Path) -> Result<std::fs::File> {
+    let dir = root.join(".yeet");
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let path = dir.join("daemon.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let id = registry::daemon_id_for(root);
+            let owner = registry::read_live()
+                .ok()
+                .and_then(|live| live.into_iter().find(|e| e.daemon_id == id))
+                .map(|e| format!(" (pid {}, port {})", e.pid, e.port))
+                .unwrap_or_default();
+            bail!(
+                "another yeet-daemon is already serving {}{owner}. Stop it, or connect to it, \
+                 instead of starting a second one; this daemon exits without touching .yeet/",
+                registry::normalize_root_for_display(root)
+            )
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("lock {}", path.display())),
+    }
 }
 
 static SHUTDOWN: std::sync::LazyLock<tokio::sync::Notify> =
@@ -617,6 +666,7 @@ fn parse_args() -> Result<CliArgs> {
     let mut dry_run = false;
     let mut allow_remote = false;
     let mut no_sourcemap = false;
+    let mut editor: Option<String> = None;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--debug-echo" {
@@ -636,6 +686,10 @@ fn parse_args() -> Result<CliArgs> {
             );
         } else if let Some(rest) = arg.strip_prefix("--bind=") {
             bind = Some(rest.to_owned());
+        } else if arg == "--editor" {
+            editor = Some(iter.next().context("--editor requires a name (e.g. fluw, vscode)")?);
+        } else if let Some(rest) = arg.strip_prefix("--editor=") {
+            editor = Some(rest.to_owned());
         } else if arg.starts_with("--") {
             bail!("unknown flag: {arg}");
         } else if positional.is_none() {
@@ -668,6 +722,10 @@ fn parse_args() -> Result<CliArgs> {
         reset_base_tree,
         dry_run,
         no_sourcemap,
+        editor: editor
+            .or_else(|| std::env::var("YEET_EDITOR").ok())
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty()),
     })
 }
 
@@ -679,6 +737,7 @@ async fn event_pump(
     bcast_tx: broadcast::Sender<Arc<ServerMsg>>,
 ) {
     while let Some(event) = fs_rx.recv().await {
+        let _busy = Busy::new();
         if let Err(e) = handle_fs_event(&state, event, &bcast_tx).await {
             warn!(error = ?e, "fs event handling failed");
         }
@@ -703,28 +762,90 @@ async fn event_pump(
 async fn sourcemap_writer(
     state: SharedState,
     mut rx: mpsc::UnboundedReceiver<()>,
-    mut last_sig: Option<u64>,
+    last_sig: Option<u64>,
 ) {
+    *SOURCEMAP_SIG.lock().await = last_sig;
     while rx.recv().await.is_some() {
         tokio::time::sleep(SOURCEMAP_DEBOUNCE).await;
         // Drain everything that piled up during the debounce window.
         while rx.try_recv().is_ok() {}
-        let guard = state.read().await;
-        let sig = sourcemap::structure_signature(&guard.project, &guard.tree_fs);
-        if last_sig == Some(sig) {
-            continue;
-        }
-        let root = guard.root.clone();
-        let value = sourcemap::build_sourcemap(&guard.project, &guard.tree_fs, &guard.package_remaps);
-        drop(guard);
-        match sourcemap::write_value(&root, &value) {
-            Ok(sourcemap::WriteOutcome::Wrote) => last_sig = Some(sig),
-            // Leave `last_sig` untouched so the next structural change retries.
-            // `write_value` already logged why it skipped.
-            Ok(sourcemap::WriteOutcome::SkippedForeign) => {}
-            Err(e) => warn!(error = ?e, "failed to write sourcemap.json"),
-        }
+        write_sourcemap_if_changed(&state).await;
     }
+}
+
+static SOURCEMAP_SIG: std::sync::LazyLock<Mutex<Option<u64>>> = std::sync::LazyLock::new(|| Mutex::new(None));
+
+async fn write_sourcemap_if_changed(state: &SharedState) {
+    let mut last_sig = SOURCEMAP_SIG.lock().await;
+    let guard = state.read().await;
+    let sig = sourcemap::structure_signature(&guard.project, &guard.tree_fs);
+    if *last_sig == Some(sig) {
+        return;
+    }
+    let root = guard.root.clone();
+    let value =
+        sourcemap::build_sourcemap_aliased(&guard.project, &guard.tree_fs, &guard.package_remaps, &guard.name_aliases);
+    drop(guard);
+    match sourcemap::write_value(&root, &value) {
+        Ok(sourcemap::WriteOutcome::Wrote) => *last_sig = Some(sig),
+        // Leave `last_sig` untouched so the next structural change retries.
+        // `write_value` already logged why it skipped.
+        Ok(sourcemap::WriteOutcome::SkippedForeign) => {}
+        Err(e) => warn!(error = ?e, "failed to write sourcemap.json"),
+    }
+}
+
+static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_ACTIVITY: std::sync::LazyLock<std::sync::Mutex<Instant>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Instant::now()));
+
+struct Busy;
+
+impl Busy {
+    fn new() -> Self {
+        INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        *LAST_ACTIVITY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+        INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+async fn drain_for_shutdown(state: &SharedState) {
+    let began = Instant::now();
+    loop {
+        let quiet = LAST_ACTIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .elapsed()
+            >= SHUTDOWN_QUIET;
+        let idle = quiet && INFLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0;
+        let settled = {
+            let guard = state.read().await;
+            guard.pending_applies.is_empty() || !guard.plugin_sessions.values().any(|c| c.attached)
+        };
+        if idle && settled {
+            break;
+        }
+        if began.elapsed() >= SHUTDOWN_DRAIN {
+            warn!(
+                inflight = INFLIGHT.load(std::sync::atomic::Ordering::Acquire),
+                unconfirmed = state.read().await.pending_applies.len(),
+                "shutdown: drain window over; exiting with work still in flight"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if state.read().await.sourcemap_tx.is_some() {
+        write_sourcemap_if_changed(state).await;
+    }
+    flush_base(state).await;
+    info!(elapsed_ms = began.elapsed().as_millis(), "shutdown: flushed");
 }
 
 async fn handle_fs_event(
@@ -740,6 +861,9 @@ async fn handle_fs_event(
         // Backend error/overflow: re-scan the whole tree and reconcile.
         FileEvent::Rescan => return handle_rescan(state, bcast_tx).await,
     };
+    if state.read().await.rel_raw(&abs_for_meta).is_some_and(|r| r == ".yeet" || r.starts_with(".yeet/")) {
+        return Ok(());
+    }
     if is_meta_file(&abs_for_meta) {
         return handle_meta_event(state, event, bcast_tx).await;
     }
@@ -917,12 +1041,31 @@ async fn handle_fs_event(
                 return Ok(());
             };
 
-            let raw = std::fs::read_to_string(&abs)
-                .with_context(|| format!("read {}", abs.display()))?;
+            let raw = match std::fs::read_to_string(&abs) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    let reason = format!("{} is not valid UTF-8 and was not synced", abs.display());
+                    warn!(path = %rel, "{reason}");
+                    state.write().await.unreadable_files.insert(rel.clone(), reason.clone());
+                    broadcast_server_msg(
+                        state,
+                        bcast_tx,
+                        ServerMsg::SyncError {
+                            kind: SyncErrorKind::HandlerFailed,
+                            path: rel,
+                            reason,
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(e) => return Err(e).with_context(|| format!("read {}", abs.display())),
+            };
             let (content, meta) = normalize_from_disk(&raw);
             let sha = sha256_hex(content.as_bytes());
 
             let mut guard = state.write().await;
+            guard.unreadable_files.remove(&rel);
             let prev_hash = guard.tree_fs.get(&rel).map(|e| e.sha256.clone());
             let debug_echo = guard.debug_echo;
 
@@ -958,7 +1101,8 @@ async fn handle_fs_event(
             // When several pending entries share the sha, prefer the one
             // whose basename (file stem) matches the new path, else the
             // oldest by `since`.
-            let rename_pick = if prev_hash.is_none() {
+            let recreated_in_place = guard.fs_removed_pending.remove(&rel).is_some();
+            let rename_pick = if prev_hash.is_none() && !recreated_in_place {
                 let new_stem = Path::new(&rel).file_stem().and_then(|s| s.to_str());
                 guard
                     .fs_removed_pending
@@ -970,17 +1114,17 @@ async fn handle_fs_event(
                         (!same_stem, p.since)
                     })
                     .map(|p| p.path.clone())
+                    .or_else(|| vanished_twin(&guard, &rel, &sha))
             } else {
                 None
             };
             if let Some(old_path) = rename_pick {
-                let pending = guard
-                    .fs_removed_pending
-                    .remove(&old_path)
-                    .expect("rename_pick was just read from fs_removed_pending");
+                if guard.fs_removed_pending.remove(&old_path).is_none() {
+                    guard.tree_fs.remove(&old_path);
+                    guard.meta.remove(&old_path);
+                }
+                guard.mark_sourcemap_dirty();
                 let new_path = rel.clone();
-                let kind_resolved = pending.entry.kind; // preserve the original kind, matches `kind` here too
-                let _ = kind_resolved;
                 let new_entry = TreeEntry {
                     kind,
                     content: content.clone(),
@@ -993,6 +1137,9 @@ async fn handle_fs_event(
                 }
                 if let Some(base) = guard.tree_base.remove(&old_path) {
                     guard.tree_base.insert(new_path.clone(), base);
+                }
+                if guard.unconfirmed_base.remove(&old_path) {
+                    guard.unconfirmed_base.insert(new_path.clone());
                 }
                 if let Some(studio) = guard.tree_studio.remove(&old_path) {
                     guard.tree_studio.insert(new_path.clone(), studio);
@@ -1127,7 +1274,11 @@ async fn handle_fs_event(
                 let still_pending = {
                     let mut guard = state2.write().await;
                     let was_pending = guard.fs_removed_pending.remove(&rel2).is_some();
-                    if was_pending {
+                    if was_pending && file_exists_with_exact_case(&abs) {
+                        if let Err(e) = guard.ingest_fs_file(&abs) {
+                            warn!(path = %rel2, error = ?e, "re-reading a file recreated after its removal failed");
+                        }
+                    } else if was_pending {
                         // B5: a real delete (no rename paired within the
                         // window) — drop the orphaned attribute map too,
                         // mirroring `delete_from_fs`. A paired rename instead
@@ -1152,6 +1303,29 @@ async fn handle_fs_event(
 
     // From here on we're holding nothing; re-acquire to run the merge step.
     reconcile_path(state, &path, bcast_tx).await
+}
+
+fn vanished_twin(guard: &ProjectState, rel: &str, sha: &str) -> Option<String> {
+    let stem = |p: &str| Path::new(p).file_stem().map(std::ffi::OsStr::to_os_string);
+    let new_stem = stem(rel);
+    guard
+        .tree_fs
+        .iter()
+        .filter(|(key, entry)| key.as_str() != rel && entry.sha256 == sha && !entry.content.is_empty())
+        .filter(|(key, _)| !file_exists_with_exact_case(&guard.root.join(guard.fs_rel_for(key))))
+        .min_by_key(|(key, _)| (stem(key) != new_stem, (*key).clone()))
+        .map(|(key, _)| key.clone())
+}
+
+fn file_exists_with_exact_case(abs: &Path) -> bool {
+    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
+        return false;
+    };
+    std::fs::read_dir(parent).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|e| e.file_name() == name && e.file_type().is_ok_and(|t| t.is_file()))
+    })
 }
 
 /// Recovers from a watcher backend error/overflow (AUDITORIA-YEET.md M19):
@@ -1272,12 +1446,14 @@ fn find_dir_rename_source(
             start = end + 1;
         }
     }
+    let disk_shas: HashMap<&str, &str> = disk_sig.iter().map(|(sub, sha)| (sub.as_str(), sha.as_str())).collect();
+    let mut best: Option<(usize, String)> = None;
     for cand in candidates {
         if cand == new_dir_rel {
             continue;
         }
         // A rename removes the old directory; a copy leaves it on disk.
-        if guard.root.join(&cand).exists() {
+        if guard.root.join(guard.fs_rel_for(&cand)).exists() {
             continue;
         }
         let prefix = format!("{cand}/");
@@ -1287,11 +1463,26 @@ fn find_dir_rename_source(
             .filter(|(k, _)| k.starts_with(&prefix))
             .map(|(k, e)| (k[prefix.len()..].to_owned(), e.sha256.clone()))
             .collect();
-        if !sig.is_empty() && &sig == disk_sig {
+        if sig.is_empty() {
+            continue;
+        }
+        if &sig == disk_sig {
             return Some(cand);
         }
+        let shared = sig.iter().filter(|(sub, sha)| disk_shas.get(sub.as_str()) == Some(&sha.as_str())).count();
+        let edited = sig
+            .iter()
+            .filter(|(sub, sha)| disk_shas.get(sub.as_str()).is_some_and(|d| *d != sha.as_str()))
+            .count();
+        if sig.len() >= 2
+            && edited <= 1
+            && shared * 2 > sig.len()
+            && best.as_ref().is_none_or(|(n, _)| shared > *n)
+        {
+            best = Some((shared, cand));
+        }
     }
-    None
+    best.map(|(_, cand)| cand)
 }
 
 /// Handles a `Touched` event whose path is a directory. On Windows a folder
@@ -1346,6 +1537,7 @@ async fn handle_dir_touched(
     // FileRenamed for each. Content/sha/kind come from the tracked entry,
     // which by construction (the signature match) equals what is on disk.
     let mut children: Vec<(String, String, TreeEntry)> = Vec::new();
+    let mut superseded: Vec<(String, Option<TreeEntry>, Option<TreeEntry>)> = Vec::new();
     let old_keys: Vec<String> = guard
         .tree_fs
         .keys()
@@ -1355,6 +1547,15 @@ async fn handle_dir_touched(
     for old_key in old_keys {
         let suffix = &old_key[old_prefix.len()..];
         let new_key = format!("{new_prefix}{suffix}");
+        if guard.tree_fs.contains_key(&new_key) {
+            guard.tree_fs.remove(&old_key);
+            guard.meta.remove(&old_key);
+            guard.meta_attributes.remove(&old_key);
+            let base = guard.tree_base.remove(&old_key);
+            let studio = guard.tree_studio.remove(&old_key);
+            superseded.push((old_key, base, studio));
+            continue;
+        }
         if let Some(entry) = guard.tree_fs.get(&old_key).cloned() {
             children.push((old_key, new_key, entry));
         }
@@ -1362,9 +1563,19 @@ async fn handle_dir_touched(
 
     rekey_tree(&mut guard.tree_fs, &old_prefix, &new_prefix);
     rekey_tree(&mut guard.tree_base, &old_prefix, &new_prefix);
+    guard.rekey_unconfirmed(&old_prefix, &new_prefix);
     rekey_tree(&mut guard.tree_studio, &old_prefix, &new_prefix);
     rekey_meta(&mut guard.meta, &old_prefix, &new_prefix);
     rekey_meta_attributes(&mut guard.meta_attributes, &old_prefix, &new_prefix);
+    for (old_key, base, studio) in &superseded {
+        if let Some(base) = base {
+            guard.tree_base.insert(old_key.clone(), base.clone());
+        }
+        if let Some(studio) = studio {
+            guard.tree_studio.insert(old_key.clone(), studio.clone());
+        }
+    }
+    guard.mark_sourcemap_dirty();
     // Re-key any collision flags so a paused path follows the rename.
     let moved_collisions: Vec<String> = guard
         .pending_collisions
@@ -1413,6 +1624,26 @@ async fn handle_dir_touched(
             },
         )
         .await;
+    }
+    let mut stale: Vec<String> = superseded.into_iter().map(|(old_key, _, _)| old_key).collect();
+    {
+        let mut guard = state.write().await;
+        for file in &disk {
+            let key = format!("{new_prefix}{}", file.subpath);
+            if guard.tree_fs.get(&key).is_some_and(|e| e.sha256 == file.sha256) {
+                continue;
+            }
+            match guard.ingest_fs_file(&new_dir_abs.join(&file.subpath)) {
+                Ok(Some(rel)) => stale.push(rel),
+                Ok(None) => {}
+                Err(e) => warn!(path = %key, error = ?e, "re-reading a renamed folder's child failed"),
+            }
+        }
+    }
+    for path in stale {
+        if let Err(e) = reconcile_path(state, &path, bcast_tx).await {
+            warn!(path = %path, error = ?e, "reconcile after a folder rename failed");
+        }
     }
     Ok(())
 }
@@ -1517,7 +1748,50 @@ fn sort_paths_for_apply<S: AsRef<str>>(paths: &mut [S]) {
     });
 }
 
+tokio::task_local! {
+    static PLUGIN_SESSION: String;
+}
+
 // ─── Shared reconciliation helper ───────────────────────────────────────────
+
+async fn pair_before_create(
+    state: &SharedState,
+    path: &str,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+) -> Option<String> {
+    let creates = |g: &ProjectState| {
+        g.tree_fs.contains_key(path)
+            && !g.tree_studio.contains_key(path)
+            && !g.tree_base.contains_key(path)
+            && !g.pending_applies.contains_key(path)
+            && !g.name_aliases.contains_key(path)
+    };
+    if !creates(&*state.read().await) {
+        return Some(path.to_owned());
+    }
+    let mut guard = state.write().await;
+    if !creates(&guard) {
+        return Some(path.to_owned());
+    }
+    if guard.pair_escaped_names().contains(path) {
+        drop(guard);
+        warn!(path = %path, "new disk file matches more than one unpaired Studio script; not creating it in Studio");
+        broadcast_server_msg(
+            state,
+            bcast_tx,
+            ServerMsg::NameCollision {
+                path: path.to_owned(),
+                message: format!("{path} matches more than one Studio script by escaped name; pick a side in the sync preview"),
+            },
+        )
+        .await;
+        return None;
+    }
+    if guard.tree_fs.contains_key(path) {
+        return Some(path.to_owned());
+    }
+    guard.name_aliases.iter().find(|(_, d)| d.as_str() == path).map(|(s, _)| s.clone()).or_else(|| Some(path.to_owned()))
+}
 
 /// Runs `merge_file` for `path` and applies the outcome, including I/O and
 /// broadcasts. Caller is expected to have already updated whichever tree
@@ -1527,14 +1801,26 @@ async fn reconcile_path(
     path: &str,
     bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
 ) -> Result<()> {
+    let Some(path) = pair_before_create(state, path, bcast_tx).await else {
+        return Ok(());
+    };
+    let path = path.as_str();
     let (outcome, has_pending) = {
         let guard = state.read().await;
-        let outcome = merge_file(
-            path,
-            guard.tree_base.get(path),
-            guard.tree_studio.get(path),
-            guard.tree_fs.get(path),
-        );
+        let outcome = match guard.pending_applies.get(path) {
+            Some(in_flight) => merge_file(
+                path,
+                in_flight.entry.as_ref(),
+                in_flight.entry.as_ref(),
+                guard.tree_fs.get(path),
+            ),
+            None => merge_file(
+                path,
+                guard.tree_base.get(path),
+                guard.tree_studio.get(path),
+                guard.tree_fs.get(path),
+            ),
+        };
         (outcome, guard.pending_conflicts.contains_key(path))
     };
     // A2/race-1: while a conflict for `path` is awaiting the user's
@@ -1585,6 +1871,9 @@ async fn apply_outcome(
                 .get(path)
                 .cloned()
                 .or_else(|| guard.tree_studio.get(path).cloned());
+            if guard.tree_studio.get(path).map(|e| &e.sha256) == new_base.as_ref().map(|e| &e.sha256) {
+                guard.unconfirmed_base.remove(path);
+            }
             match new_base {
                 Some(e) => {
                     guard.tree_base.insert(path.to_owned(), e);
@@ -1658,20 +1947,39 @@ async fn write_to_fs(
         }
     }
     let mut guard = state.write().await;
+    guard.claim_disk_name(path, None);
     // A10: a package key like `.../foo/init.lua` must land on the real file
     // `.../foo/src/init.lua`. Identity for every non-package path.
     let fs_rel = guard.fs_rel_for(path);
     let abs = resolve_inside(&guard.root, &fs_rel)
         .with_context(|| format!("refusing to write unsafe path {path}"))?;
     let meta = guard.meta_for(path);
-    let encoded = encode_for_disk(&content, meta);
+    let sha = sha256_hex(content.as_bytes());
+    // AVISO: keep this re-check right before the write; tree_fs lags the watcher and skipping it overwrites unseen disk edits.
+    let DiskNow::Known(previous) = read_unless_changed_unseen(&mut guard, path, &abs, Some(&sha), Some(kind))? else {
+        drop(guard);
+        return Box::pin(reconcile_path(state, path, bcast_tx)).await;
+    };
+    let encoded = match &previous {
+        Some(raw) => encode_preserving_line_endings(raw, &content, meta),
+        None => encode_for_disk(&content, meta),
+    };
+    let backup = match previous.as_deref().filter(|raw| *raw != encoded) {
+        Some(raw) => match backup_unless_base(&guard, path, &fs_rel, raw.as_bytes()) {
+            Ok(rel) => rel,
+            Err(e) => {
+                drop(guard);
+                return backup_failed(state, path, &e, bcast_tx).await;
+            }
+        },
+        None => None,
+    };
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("mkdir -p {}", parent.display()))?;
     }
     atomic_write(&abs, encoded.as_bytes())
         .with_context(|| format!("write {}", abs.display()))?;
-    let sha = sha256_hex(content.as_bytes());
     let sha_before = guard.tree_fs.get(path).map(|e| e.sha256.clone());
     let entry = TreeEntry {
         kind,
@@ -1687,22 +1995,34 @@ async fn write_to_fs(
         // sides" base optimistically; `handle_file_applied` advances it once the
         // plugin reports success. tree_base is left untouched, so nothing to
         // persist yet.
-        guard.pending_applies.insert(
-            path.to_owned(),
-            PendingApply {
-                sha256: sha.clone(),
-                entry: Some(entry),
-                since: std::time::Instant::now(),
-            },
-        );
+        guard
+            .pending_applies
+            .insert(path.to_owned(), PendingApply::new(Some(entry), false));
         guard.meta.entry(path.to_owned()).or_insert(meta);
     } else {
         // Pure FS apply: the merge chose to write Studio's side to disk, so
         // Studio already holds this content and both sides now agree — advance
         // base immediately (there is nothing to ACK on the Studio side).
         guard.tree_base.insert(path.to_owned(), entry);
+        guard.unconfirmed_base.remove(path);
         guard.meta.entry(path.to_owned()).or_insert(meta);
+        guard.pending_applies.remove(path);
         persist_base(&guard)?;
+        let echo = if sha_before.is_some() {
+            ServerMsg::FileChanged {
+                path: path.to_owned(),
+                content: content.clone(),
+                sha256: sha.clone(),
+            }
+        } else {
+            ServerMsg::FileCreated {
+                path: path.to_owned(),
+                kind,
+                content: content.clone(),
+                sha256: sha.clone(),
+            }
+        };
+        publish_to_other_plugins(&mut guard, echo);
     }
     // A create (new path) or delete reshapes the tree; a plain content
     // overwrite does not. We mark unconditionally and let the writer's
@@ -1721,7 +2041,7 @@ async fn write_to_fs(
             sha_before: sha_before.as_deref(),
             sha_after: Some(&sha),
             session_id: &session_id,
-            note: None,
+            note: backup.as_deref(),
         },
     );
     if broadcast_to_studio {
@@ -1770,6 +2090,21 @@ async fn delete_from_fs(
     let fs_rel = guard.fs_rel_for(path);
     let abs = resolve_inside(&guard.root, &fs_rel)
         .with_context(|| format!("refusing to delete unsafe path {path}"))?;
+    // AVISO: keep this re-check right before the delete; tree_fs lags the watcher and skipping it deletes unseen disk edits.
+    let DiskNow::Known(previous) = read_unless_changed_unseen(&mut guard, path, &abs, None, None)? else {
+        drop(guard);
+        return Box::pin(reconcile_path(state, path, bcast_tx)).await;
+    };
+    let backup = match &previous {
+        Some(raw) => match yeet_daemon::backup::save(&guard.root, &fs_rel, raw.as_bytes()) {
+            Ok(rel) => Some(rel),
+            Err(e) => {
+                drop(guard);
+                return backup_failed(state, path, &e, bcast_tx).await;
+            }
+        },
+        None => None,
+    };
     if abs.is_file() {
         std::fs::remove_file(&abs)
             .with_context(|| format!("remove {}", abs.display()))?;
@@ -1805,19 +2140,16 @@ async fn delete_from_fs(
         // ACK before tree_base/tree_studio drop the path. Record a pending
         // delete rather than advancing base past an unconfirmed Studio removal.
         // tree_base is untouched here, so no persist yet.
-        guard.pending_applies.insert(
-            path.to_owned(),
-            PendingApply {
-                sha256: String::new(),
-                entry: None,
-                since: std::time::Instant::now(),
-            },
-        );
+        guard
+            .pending_applies
+            .insert(path.to_owned(), PendingApply::new(None, false));
     } else {
         // Pure FS delete: Studio has already dropped the instance, so base can
         // drop the path now.
         guard.tree_base.remove(path);
+        guard.pending_applies.remove(path);
         persist_base(&guard)?;
+        publish_to_other_plugins(&mut guard, ServerMsg::FileDeleted { path: path.to_owned() });
     }
     // A delete removes a path from the tree — a structural change the sourcemap
     // must reflect. Covers the silent Studio→disk delete path, which broadcasts
@@ -1835,7 +2167,7 @@ async fn delete_from_fs(
             sha_before: sha_before.as_deref(),
             sha_after: None,
             session_id: &session_id,
-            note: None,
+            note: backup.as_deref(),
         },
     );
     if broadcast_to_studio {
@@ -1850,6 +2182,88 @@ async fn delete_from_fs(
     }
     Ok(())
 }
+
+enum DiskNow {
+    Known(Option<String>),
+    ChangedUnseen,
+}
+
+fn read_unless_changed_unseen(
+    guard: &mut ProjectState,
+    path: &str,
+    abs: &Path,
+    writing_sha: Option<&str>,
+    kind: Option<ScriptKind>,
+) -> Result<DiskNow> {
+    let raw = match std::fs::read_to_string(abs) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DiskNow::Known(None)),
+        Err(e) => return Err(e).with_context(|| format!("read {} before changing it", abs.display())),
+    };
+    let (disk_content, disk_meta) = normalize_from_disk(&raw);
+    let disk_sha = sha256_hex(disk_content.as_bytes());
+    let known = guard.tree_fs.get(path);
+    if known.map(|e| e.sha256.as_str()) == Some(disk_sha.as_str()) || writing_sha == Some(disk_sha.as_str()) {
+        return Ok(DiskNow::Known(Some(raw)));
+    }
+    warn!(path = %path, "disk changed before the watcher reported it; merging instead of overwriting or deleting");
+    let kind = kind
+        .or_else(|| known.or_else(|| guard.tree_base.get(path)).map(|e| e.kind))
+        .or_else(|| path.rsplit('/').next().and_then(classify).map(|(_, k)| k))
+        .unwrap_or(ScriptKind::ModuleScript);
+    guard.tree_fs.insert(
+        path.to_owned(),
+        TreeEntry {
+            kind,
+            content: disk_content,
+            sha256: disk_sha,
+        },
+    );
+    guard.meta.insert(path.to_owned(), disk_meta);
+    Ok(DiskNow::ChangedUnseen)
+}
+
+fn backup_unless_base(guard: &ProjectState, path: &str, fs_rel: &str, bytes: &[u8]) -> Result<Option<String>> {
+    if let Ok(raw) = std::str::from_utf8(bytes) {
+        let sha = sha256_hex(normalize_from_disk(raw).0.as_bytes());
+        if guard.base_confirmed(path) && guard.tree_base.get(path).is_some_and(|b| b.sha256 == sha) {
+            return Ok(None);
+        }
+    }
+    yeet_daemon::backup::save(&guard.root, fs_rel, bytes).map(Some)
+}
+
+async fn backup_failed(
+    state: &SharedState,
+    path: &str,
+    error: &anyhow::Error,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+) -> Result<()> {
+    let reason = format!("could not back up {path} under .yeet/backup, so the file was left untouched: {error:#}");
+    warn!(path = %path, "{reason}");
+    broadcast_server_msg(
+        state,
+        bcast_tx,
+        ServerMsg::SyncError {
+            kind: SyncErrorKind::HandlerFailed,
+            path: path.to_owned(),
+            reason: reason.clone(),
+        },
+    )
+    .await;
+    Err(BackupFailed(reason).into())
+}
+
+#[derive(Debug)]
+struct BackupFailed(String);
+
+impl std::fmt::Display for BackupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BackupFailed {}
 
 /// Returns true when `candidate` may safely be removed by the prune
 /// helpers — i.e. it sits strictly under the project root, isn't a Rojo
@@ -2068,7 +2482,7 @@ fn prune_all_empty_subdirs_pass(
     let mut removed = 0usize;
     let mut visited = 0usize;
     let mut refused_unsafe = 0usize;
-    let mut kept_with_code = 0usize;
+    let mut kept_non_empty = 0usize;
     for mount in mapping_roots {
         // Collect every directory under `mount` in deepest-first order.
         // Then process serially without any walker state to invalidate.
@@ -2109,44 +2523,14 @@ fn prune_all_empty_subdirs_pass(
                 }
                 continue;
             }
-            // Aggressive sweep extension: a subtree that contains no
-            // `.luau` / `.lua` source file is logically dead — its
-            // contents are scaffolding from an earlier syncback (init
-            // metas, package-manager leftovers, sentinel files like
-            // `.gitkeep`). Drop the whole subtree so users don't see
-            // ghost folders in the IDE after every reconnect (this is
-            // the Wally/pesde leftover scenario users keep hitting).
-            if aggressive {
-                if subtree_has_no_code(candidate) {
-                    match std::fs::remove_dir_all(candidate) {
-                        Ok(()) => {
-                            removed += 1;
-                            tracing::info!(
-                                dir = %candidate.display(),
-                                "prune: removed code-less subtree"
-                            );
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                dir = %candidate.display(),
-                                error = ?e,
-                                "prune: code-less remove_dir_all skipped"
-                            );
-                        }
-                    }
-                } else {
-                    kept_with_code += 1;
-                }
-            } else {
-                kept_with_code += 1;
-            }
+            kept_non_empty += 1;
         }
     }
     if visited > 0 {
         tracing::info!(
             visited,
             removed,
-            kept_with_code,
+            kept_non_empty,
             refused_unsafe,
             aggressive,
             "prune pass summary"
@@ -2182,41 +2566,6 @@ fn collect_dirs_bottom_up(start: &Path, out: &mut Vec<PathBuf>) {
         }
     }
     out.push(start.to_path_buf());
-}
-
-/// Returns true when no `.luau` / `.lua` file lives anywhere beneath `dir`.
-/// Empty subtrees and subtrees made up entirely of `.meta.json` artifacts,
-/// `.gitkeep`-style sentinels, READMEs or `.rbxm` blobs all count as
-/// "no code present" — Yeet treats the directory as a structural orphan
-/// of an old syncback and prunes it. The user explicitly asked for this:
-/// "deletar todas as pastas que não contêm um código dentro".
-///
-/// We deliberately do NOT classify `.rbxm` as code. The intent is that
-/// folders without source files are scaffolding produced by the syncback
-/// (`init.meta.json` for an empty Folder instance, package-manager
-/// leftovers, etc.) and re-emit deterministically on the next syncback
-/// if Studio still wants them.
-///
-/// Symlinks aren't followed (`follow_links(false)`); a symlink entry has
-/// `file_type().is_file()` false on most platforms, but even where it
-/// reports true the surrounding `is_safe_to_prune_with` already refused
-/// the candidate root by junction check.
-fn subtree_has_no_code(dir: &Path) -> bool {
-    let walker = walkdir::WalkDir::new(dir).follow_links(false);
-    for entry in walker.into_iter().filter_map(Result::ok) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Some(name) = entry.path().file_name().and_then(|s| s.to_str()) else {
-            // Non-UTF-8 file names: be conservative, treat as "code present"
-            // so we don't blow away unfamiliar user content.
-            return false;
-        };
-        if classify(name).is_some() {
-            return false;
-        }
-    }
-    true
 }
 
 /// Runs the aggressive sweep across the project's `$path` mappings. Shared
@@ -2280,7 +2629,10 @@ async fn push_to_studio(
         content: content.clone(),
         sha256: sha.clone(),
     };
-    let existed = guard.tree_studio.contains_key(path);
+    let existed = match guard.pending_applies.get(path) {
+        Some(in_flight) => in_flight.entry.is_some(),
+        None => guard.tree_studio.contains_key(path),
+    };
     // A4/M14 apply-ACK: do NOT advance tree_studio/tree_base here. Record the
     // push as a pending apply and let `handle_file_applied` move the trees once
     // the plugin confirms it actually mutated the DataModel. Advancing
@@ -2289,15 +2641,10 @@ async fn push_to_studio(
     // side, Studio never receives the content while the daemon already believes
     // it synced. `tree_fs` already holds `content` (that is why we are pushing),
     // so the fs side needs no change.
-    guard.pending_applies.insert(
-        path.to_owned(),
-        PendingApply {
-            sha256: sha.clone(),
-            entry: Some(entry),
-            since: std::time::Instant::now(),
-        },
-    );
-    let receivers = bcast_tx.receiver_count();
+    guard
+        .pending_applies
+        .insert(path.to_owned(), PendingApply::new(Some(entry), !existed));
+    let plugins_attached = guard.plugin_sessions.values().filter(|c| c.attached).count();
     let project_root = guard.root.clone();
     let session_id = guard.session_id.clone();
     drop(guard);
@@ -2336,7 +2683,7 @@ async fn push_to_studio(
     info!(
         path = %path,
         kind = kind_label,
-        receivers = receivers,
+        plugins_attached,
         "push_to_studio: broadcasting"
     );
     broadcast_server_msg(state, bcast_tx, msg).await;
@@ -2375,14 +2722,9 @@ async fn delete_on_studio(
     // delete sentinel), or the old-plugin timeout fallback fires. Removing
     // tree_base now would let the daemon believe Studio deleted the instance
     // when `withRecording` actually failed and it still exists.
-    guard.pending_applies.insert(
-        path.to_owned(),
-        PendingApply {
-            sha256: String::new(),
-            entry: None,
-            since: std::time::Instant::now(),
-        },
-    );
+    guard
+        .pending_applies
+        .insert(path.to_owned(), PendingApply::new(None, false));
     // B5: drop the orphaned per-path attribute map now (mirrors
     // `delete_from_fs`). This one piece is cleared eagerly — a stale attr map
     // re-attached to an instance that later reused the path is worse than
@@ -2426,6 +2768,7 @@ async fn handle_file_applied(
     state: &SharedState,
     path: String,
     sha256: String,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
 ) -> Result<()> {
     let mut guard = state.write().await;
     let Some(pending) = guard.pending_applies.get(&path) else {
@@ -2448,6 +2791,9 @@ async fn handle_file_applied(
     // drop the path for a confirmed delete), then persist the base tree.
     let entry = pending.entry.clone();
     guard.pending_applies.remove(&path);
+    guard.unconfirmed_base.remove(&path);
+    let disk_moved_on =
+        guard.tree_fs.get(&path).map(|e| e.sha256.as_str()) != entry.as_ref().map(|e| e.sha256.as_str());
     match entry {
         Some(e) => {
             guard.tree_studio.insert(path.clone(), e.clone());
@@ -2459,96 +2805,105 @@ async fn handle_file_applied(
         }
     }
     persist_base(&guard)?;
+    drop(guard);
     debug!(path = %path, "apply confirmed by plugin; tree_base advanced");
+    if disk_moved_on {
+        return reconcile_path(state, &path, bcast_tx).await;
+    }
     Ok(())
 }
 
-/// A4/M14 apply-NAK: the plugin could NOT apply a Studio-direction push
-/// (`TryBeginRecording` returned nil — user dragging a handle / another
-/// recording open — or the target instance could not be resolved). Drop the
-/// pending apply WITHOUT advancing `tree_base`, so the divergence stays real and
-/// the next reconcile re-detects it, and surface a `SyncError` so the failure is
-/// visible instead of silently swallowed (`swallow-1`). Because base stays put,
-/// a later user edit from Studio's still-old content raises a conflict rather
-/// than cascading into an overwrite of disk content that never reached Studio.
 async fn handle_file_apply_failed(
     state: &SharedState,
     path: String,
     reason: String,
     bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
 ) -> Result<()> {
-    let had_pending = {
+    let gave_up = {
         let mut guard = state.write().await;
-        guard.pending_applies.remove(&path).is_some()
+        let Some(pending) = guard.pending_applies.get_mut(&path) else {
+            trace!(path = %path, "FileApplyFailed with no pending apply; ignoring");
+            return Ok(());
+        };
+        if pending.attempts >= MAX_APPLY_ATTEMPTS {
+            guard.pending_applies.remove(&path);
+            true
+        } else {
+            pending.nak = true;
+            pending.since = std::time::Instant::now();
+            false
+        }
     };
-    if !had_pending {
-        trace!(path = %path, "FileApplyFailed with no pending apply; ignoring");
-        return Ok(());
+    warn!(path = %path, reason = %reason, gave_up, "plugin could not apply Studio change");
+    if gave_up {
+        report_apply_given_up(state, bcast_tx, path, format!("Studio could not apply the change: {reason}")).await;
     }
-    warn!(
-        path = %path,
-        reason = %reason,
-        "plugin could not apply Studio change; leaving tree_base unadvanced so the divergence re-detects"
-    );
+    Ok(())
+}
+
+async fn sweep_pending_applies(
+    state: &SharedState,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+) -> Result<()> {
+    let now = std::time::Instant::now();
+    let mut resend: Vec<ServerMsg> = Vec::new();
+    let mut given_up: Vec<String> = Vec::new();
+    {
+        let mut guard = state.write().await;
+        for (path, pending) in guard.pending_applies.iter_mut() {
+            let wait = if pending.nak {
+                Duration::from_secs(NAK_RETRY_SECS)
+            } else {
+                Duration::from_secs(APPLY_ACK_TIMEOUT_SECS)
+            };
+            if now.duration_since(pending.since) < wait {
+                continue;
+            }
+            if pending.attempts >= MAX_APPLY_ATTEMPTS {
+                given_up.push(path.clone());
+                continue;
+            }
+            pending.attempts += 1;
+            pending.nak = false;
+            pending.since = now;
+            resend.push(pending.frame(path));
+        }
+        for path in &given_up {
+            guard.pending_applies.remove(path);
+        }
+    }
+    for frame in resend {
+        broadcast_server_msg(state, bcast_tx, frame).await;
+    }
+    for path in given_up {
+        report_apply_given_up(
+            state,
+            bcast_tx,
+            path,
+            format!("Studio did not confirm the change after {MAX_APPLY_ATTEMPTS} attempts"),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+async fn report_apply_given_up(
+    state: &SharedState,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+    path: String,
+    reason: String,
+) {
+    warn!(path = %path, reason = %reason, "giving up on a Studio apply; tree_base left unadvanced");
     broadcast_server_msg(
         state,
         bcast_tx,
         ServerMsg::SyncError {
             kind: SyncErrorKind::HandlerFailed,
             path,
-            reason: format!("Studio could not apply the change: {reason}"),
+            reason,
         },
     )
     .await;
-    Ok(())
-}
-
-/// A4/M14 old-plugin timeout fallback. A current plugin ACKs a Studio-direction
-/// push within a round-trip, so `pending_applies` normally drains via
-/// `handle_file_applied`. But a pre-A4 plugin never sends `FileApplied`, and a
-/// frame can be lost — either would wedge the path forever (`tree_base` frozen,
-/// spurious conflicts on the next edit). So once an entry is older than
-/// `APPLY_ACK_TIMEOUT_SECS`, advance the trees anyway, restoring the legacy
-/// "advance on broadcast" behaviour for that path. A current plugin never
-/// reaches this branch; it is the documented escape hatch, not the happy path.
-async fn sweep_pending_applies(state: &SharedState) -> Result<()> {
-    let timeout = std::time::Duration::from_secs(APPLY_ACK_TIMEOUT_SECS);
-    let mut guard = state.write().await;
-    if guard.pending_applies.is_empty() {
-        return Ok(());
-    }
-    let now = std::time::Instant::now();
-    let expired: Vec<String> = guard
-        .pending_applies
-        .iter()
-        .filter(|(_, p)| now.duration_since(p.since) >= timeout)
-        .map(|(k, _)| k.clone())
-        .collect();
-    if expired.is_empty() {
-        return Ok(());
-    }
-    for path in &expired {
-        let Some(pending) = guard.pending_applies.remove(path) else {
-            continue;
-        };
-        match pending.entry {
-            Some(e) => {
-                guard.tree_studio.insert(path.clone(), e.clone());
-                guard.tree_base.insert(path.clone(), e);
-            }
-            None => {
-                guard.tree_studio.remove(path);
-                guard.tree_base.remove(path);
-            }
-        }
-        warn!(
-            path = %path,
-            timeout_secs = APPLY_ACK_TIMEOUT_SECS,
-            "apply-ACK timeout: advancing tree_base without confirmation (old plugin or lost FileApplied)"
-        );
-    }
-    persist_base(&guard)?;
-    Ok(())
 }
 
 async fn record_conflict(
@@ -2673,9 +3028,43 @@ async fn refresh_pending_conflict(
     Ok(())
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn persist_base(guard: &ProjectState) -> Result<()> {
-    tree::save_base_tree(&guard.root, &guard.tree_base)?;
+    guard.base_dirty.store(true, std::sync::atomic::Ordering::Release);
     Ok(())
+}
+
+static BASE_WRITE: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
+
+async fn flush_base(state: &SharedState) {
+    let _write = BASE_WRITE.lock().await;
+    let (root, encoded, unconfirmed) = {
+        let guard = state.read().await;
+        if !guard.base_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        (guard.root.clone(), tree::encode_base_tree(&guard.tree_base), guard.unconfirmed_base.clone())
+    };
+    let written = match encoded {
+        Ok(bytes) => tokio::task::spawn_blocking(move || {
+            yeet_daemon::state::persist_base_files(&root, &bytes, &unconfirmed)
+        })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = written {
+        warn!(error = %format!("{e:#}"), "could not persist the base tree; will retry");
+        state.read().await.base_dirty.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+async fn base_persister(state: SharedState) {
+    loop {
+        tokio::time::sleep(BASE_PERSIST_INTERVAL).await;
+        flush_base(&state).await;
+    }
 }
 
 /// Converts a `FileConflict` (with `auto_hunks` and internal fields) to the
@@ -3079,6 +3468,64 @@ fn merge_dir_into(from_dir: &Path, into_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn read_unless_missing(abs: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(abs) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::from(e).context(format!("read {}", abs.display()))),
+    }
+}
+
+fn rename_backups(guard: &ProjectState, case: RenameCase, old_abs: &Path, new_abs: &Path, new_path: &str) -> Result<Vec<String>> {
+    let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+    if same(old_abs, new_abs) {
+        return Ok(Vec::new());
+    }
+    let mut saved = Vec::new();
+    if let Some(bytes) = read_unless_missing(new_abs)? {
+        saved.extend(backup_unless_base(guard, new_path, &guard.fs_rel_for(new_path), &bytes)?);
+    }
+    if case != RenameCase::DirToDir
+        && let (Some(old_meta), Some(new_meta)) = (meta_sidecar_abs(old_abs), meta_sidecar_abs(new_abs))
+        && old_meta.is_file()
+        && !same(&old_meta, &new_meta)
+        && let Some(bytes) = read_unless_missing(&new_meta)?
+        && bytes != std::fs::read(&old_meta)?
+    {
+        saved.push(yeet_daemon::backup::save(&guard.root, &guard.rel_raw(&new_meta).unwrap_or_default(), &bytes)?);
+    }
+    if let (RenameCase::DirToDir, Some(old_dir), Some(new_dir)) = (case, old_abs.parent(), new_abs.parent())
+        && old_dir.is_dir()
+        && new_dir.is_dir()
+    {
+        for (abs, bytes) in merge_would_drop(old_dir, new_dir)? {
+            let fs_rel = guard.rel_raw(&abs).unwrap_or_default();
+            let key = guard.relative(&abs).unwrap_or_else(|| fs_rel.clone());
+            saved.extend(backup_unless_base(guard, &key, &fs_rel, &bytes)?);
+        }
+    }
+    Ok(saved)
+}
+
+fn merge_would_drop(from_dir: &Path, into_dir: &Path) -> std::io::Result<Vec<(PathBuf, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(from_dir)? {
+        let entry = entry?;
+        let (from, to) = (entry.path(), into_dir.join(entry.file_name()));
+        if entry.file_type()?.is_dir() {
+            out.extend(merge_would_drop(&from, &to)?);
+        } else if to.is_dir() {
+            out.push((from.clone(), std::fs::read(&from)?));
+        } else if to.is_file() {
+            let bytes = std::fs::read(&from)?;
+            if bytes != std::fs::read(&to)? {
+                out.push((from, bytes));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Performs every disk mutation for `handle_studio_renamed` and returns
 /// a `String` error on the first failure. The async caller catches the
 /// `Err` and emits a `SyncError` over the WebSocket so the plugin dock
@@ -3403,6 +3850,10 @@ async fn handle_studio_renamed(
     }
 
     let mut guard = state.write().await;
+    let case = RenameCase::classify(&old_path, &new_path);
+    let old_dir = format!("{}/", old_path.rsplit_once('/').map_or("", |(d, _)| d));
+    let replacing = if matches!(case, RenameCase::DirToDir) { &old_dir } else { &old_path };
+    guard.claim_disk_name(&new_path, Some(replacing));
     // A10: map package keys back to their real on-disk files for the rename I/O;
     // the tree re-keying below still uses the collapsed (instance-shaped) paths.
     let old_abs = match resolve_inside(&guard.root, &guard.fs_rel_for(&old_path)) {
@@ -3441,7 +3892,6 @@ async fn handle_studio_renamed(
             return Ok(());
         }
     };
-    let case = RenameCase::classify(&old_path, &new_path);
     let new_meta = guard.meta_for(&new_path);
 
     // M10: a folder move in Studio arrives as one container `DirToDir` frame
@@ -3451,7 +3901,8 @@ async fn handle_studio_renamed(
     // shape (source gone, destination present, trees point at the new path)
     // and skip it — re-running the I/O would needlessly re-write the file, and
     // the plugin that originated the move has already reparented the instance.
-    if matches!(case, RenameCase::LeafToLeaf)
+    // AVISO: DirToDir must stay here too; the plugin echoes a disk folder rename back and the echo rewrote init with stale content.
+    if matches!(case, RenameCase::LeafToLeaf | RenameCase::DirToDir)
         && !old_abs.exists()
         && new_abs.exists()
         && guard.tree_fs.contains_key(&new_path)
@@ -3469,6 +3920,14 @@ async fn handle_studio_renamed(
     // human-readable strings; we surface them to the plugin so the user
     // sees the real failure (OneDrive lock, antivirus, missing source,
     // demote refused — whatever it is) instead of a silent no-op.
+    let backups = match rename_backups(&guard, case, &old_abs, &new_abs, &new_path) {
+        Ok(saved) => saved,
+        Err(e) => {
+            drop(guard);
+            return backup_failed(state, &new_path, &e, bcast_tx).await;
+        }
+    };
+    let backup_note = (!backups.is_empty()).then(|| backups.join(", "));
     if let Err(reason) =
         perform_rename_io(case, &old_abs, &new_abs, new_meta, &content, &old_path, &new_path)
     {
@@ -3523,8 +3982,10 @@ async fn handle_studio_renamed(
                 .map(|(d, _)| d)
                 .unwrap_or_default()
         );
+        guard.move_dir_aliases(&old_path, &new_path);
         rekey_tree(&mut guard.tree_fs, &old_dir_prefix, &new_dir_prefix);
         rekey_tree(&mut guard.tree_base, &old_dir_prefix, &new_dir_prefix);
+        guard.rekey_unconfirmed(&old_dir_prefix, &new_dir_prefix);
         rekey_tree(&mut guard.tree_studio, &old_dir_prefix, &new_dir_prefix);
         rekey_meta(&mut guard.meta, &old_dir_prefix, &new_dir_prefix);
         rekey_meta_attributes(&mut guard.meta_attributes, &old_dir_prefix, &new_dir_prefix);
@@ -3544,6 +4005,8 @@ async fn handle_studio_renamed(
     }
     guard.tree_fs.insert(new_path.clone(), new_entry.clone());
     guard.tree_base.insert(new_path.clone(), new_entry.clone());
+    guard.unconfirmed_base.remove(&old_path);
+    guard.unconfirmed_base.remove(&new_path);
     guard.tree_studio.insert(new_path.clone(), new_entry);
     if let Some(meta) = old_meta {
         guard.meta.insert(new_path.clone(), meta);
@@ -3580,7 +4043,7 @@ async fn handle_studio_renamed(
             sha_before: Some(&old_path),
             sha_after: Some(&actual_sha),
             session_id: &session_id,
-            note: None,
+            note: backup_note.as_deref(),
         },
     );
 
@@ -4244,7 +4707,7 @@ async fn handshake(
         // with disk content before the plugin's divergence echo arrives,
         // masking real conflicts. Divergences get discovered when the
         // plugin's TreeBuilder sees mismatches and echoes back.
-        let (initial_files, project) = {
+        let (initial_files, project, open_conflicts) = {
             let guard = state.read().await;
             let out: Vec<FileSnapshot> = guard
                 .tree_fs
@@ -4256,7 +4719,8 @@ async fn handshake(
                     sha256: entry.sha256.clone(),
                 })
                 .collect();
-            (out, guard.project.clone())
+            let open: Vec<FileConflictView> = guard.pending_conflicts.values().map(conflict_to_view).collect();
+            (out, guard.project.clone(), open)
         };
         // Cold-boot still benefits from the sweep: the daemon may have
         // started up against a project where the user previously had
@@ -4269,7 +4733,7 @@ async fn handshake(
             files = initial_files.len(),
             "handshake: cold boot, skipping merge (plugin will echo diverges)"
         );
-        return Ok((Vec::new(), initial_files, project));
+        return Ok((open_conflicts, initial_files, project));
     }
 
     // 2. Merge every path we know about.
@@ -4817,7 +5281,10 @@ async fn handle_connection(
     let _ = request_bootstrap_preview;
 
     match role_label {
-        "extension" => run_extension_session(state, bcast_tx, peer, writer, reader).await,
+        "extension" => {
+            write_frame(&mut writer, &ServerMsg::AuthOk {}).await?;
+            run_extension_session(state, bcast_tx, peer, writer, reader).await
+        }
         "plugin" => {
             // Marks this daemon as in use for the duration of the session, so a
             // discovery probe from another Studio reports `plugin_connected`.
@@ -4995,33 +5462,30 @@ async fn run_plugin_session(
     snapshot: Vec<StudioFileSnapshot>,
     claimed_session: Option<String>,
 ) -> Result<()> {
-    // E7 resume path: if the plugin echoes back the current session_id, we
-    // skip bootstrap and replay buffered events. The drain *and* the new
-    // broadcast subscription must be created under the same write lock that
-    // `broadcast_server_msg` takes — otherwise an event sent between drain
-    // and subscribe would either be delivered twice (in both the drain Vec
-    // and the new subscription) or lost entirely.
-    let resume_outcome: Option<(Vec<ServerMsg>, broadcast::Receiver<Arc<ServerMsg>>)> =
-        if let Some(claimed) = claimed_session.as_deref() {
+    let resumed = match claimed_session.as_deref() {
+        Some(claimed) => {
             let mut guard = state.write().await;
-            if guard.session_id == claimed {
-                let frames = guard.drain_deltas();
-                let rx = bcast_tx.subscribe();
-                Some((frames, rx))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+            guard
+                .resume_plugin_session(claimed)
+                .map(|cursor| (claimed.to_owned(), cursor, guard.outbox_tx.subscribe()))
+        }
+        None => None,
+    };
 
-    let mut bcast_rx = if let Some((frames, rx)) = resume_outcome {
+    let (session, delivered, mut outbox_rx) = if let Some((session, delivered, rx)) = resumed {
+        PLUGIN_SESSION
+            .scope(session.clone(), merge_resume_snapshot(&state, snapshot, &bcast_tx))
+            .await;
+        let (frames, last) = state
+            .read()
+            .await
+            .resume_frames(delivered.load(std::sync::atomic::Ordering::Acquire), &session);
         let count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
         info!(%peer, replayed = count, "plugin resumed");
         write_frame(
             &mut writer,
             &ServerMsg::Resumed {
-                session_id: claimed_session.unwrap_or_default(),
+                session_id: session.clone(),
                 replayed: count,
             },
         )
@@ -5029,18 +5493,15 @@ async fn run_plugin_session(
         for frame in frames {
             write_frame(&mut writer, &frame).await?;
         }
-        rx
+        delivered.store(last, std::sync::atomic::Ordering::Release);
+        (session, delivered, rx)
     } else {
         if claimed_session.is_some() {
             info!(%peer, "claimed session_id did not match; falling back to full handshake");
         }
-        // Fresh plugin session. Rotate the session id (and clear the buffer)
-        // so an old plugin holding the previous id can't accidentally resume
-        // into a stale view. Subscribe inside the same lock so handshake-time
-        // broadcasts land in the new bcast_rx (the plugin de-dups via sha).
-        let (new_session_id, rx, project_root, daemon_id) = {
+        let (session, delivered, rx, project_root, daemon_id) = {
             let mut guard = state.write().await;
-            guard.rotate_session_id("plugin handshake (no resume)");
+            let (session, delivered) = guard.open_plugin_session();
             let root = guard.root.display().to_string();
             // Derived from the same root, but independently of the
             // `project_root` string above: that one is left exactly as it was
@@ -5050,7 +5511,7 @@ async fn run_plugin_session(
             // guard on upgrade. `daemon_id_for` normalizes internally, so the
             // id still matches the one discovery and the registry report.
             let id = registry::daemon_id_for(&guard.root);
-            (guard.session_id.clone(), bcast_tx.subscribe(), root, id)
+            (session, delivered, guard.outbox_tx.subscribe(), root, id)
         };
         let (conflicts, initial_files, project) = handshake(&state, snapshot, &bcast_tx).await?;
         if !conflicts.is_empty() {
@@ -5061,7 +5522,7 @@ async fn run_plugin_session(
             &ServerMsg::ProjectOpened {
                 project,
                 initial_files,
-                session_id: new_session_id,
+                session_id: session.clone(),
                 // CARGO_PKG_VERSION is the daemon's own version baked
                 // in at compile time — no runtime config needed.
                 daemon_version: format!("{}+{}", env!("CARGO_PKG_VERSION"), BUILD_STAMP),
@@ -5070,9 +5531,69 @@ async fn run_plugin_session(
             },
         )
         .await?;
-        rx
+        let unreadable: Vec<(String, String)> = state
+            .read()
+            .await
+            .unreadable_files
+            .iter()
+            .map(|(path, reason)| (path.clone(), reason.clone()))
+            .collect();
+        for (path, reason) in unreadable {
+            write_frame(
+                &mut writer,
+                &ServerMsg::SyncError {
+                    kind: SyncErrorKind::HandlerFailed,
+                    path,
+                    reason,
+                },
+            )
+            .await?;
+        }
+        (session, delivered, rx)
     };
 
+    let evict = state.read().await.eviction_signal(&session).unwrap_or_default();
+    let result = plugin_session_loop(
+        &state, &sessions, &bcast_tx, peer, &mut writer, &mut reader, &session, &delivered, &mut outbox_rx, &evict,
+    )
+    .await;
+    state.write().await.detach_plugin_session(&session);
+    info!(%peer, "plugin disconnected");
+    result
+}
+
+async fn merge_resume_snapshot(
+    state: &SharedState,
+    snapshot: Vec<StudioFileSnapshot>,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+) {
+    for snap in snapshot {
+        if state.read().await.studio_intent_sha(&snap.path) == Some(snap.sha256.as_str()) {
+            continue;
+        }
+        let path = snap.path.clone();
+        if let Err(e) =
+            handle_studio_changed(state, snap.path, snap.content, snap.sha256, Some(snap.kind), false, bcast_tx).await
+        {
+            warn!(path = %path, error = ?e, "resume snapshot entry could not be merged");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn plugin_session_loop(
+    state: &SharedState,
+    sessions: &Arc<Mutex<SyncbackSessions>>,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+    peer: SocketAddr,
+    writer: &mut WsWriter,
+    reader: &mut WsReader,
+    session: &str,
+    delivered: &std::sync::atomic::AtomicU64,
+    outbox_rx: &mut tokio::sync::watch::Receiver<u64>,
+    evict: &tokio::sync::Notify,
+) -> Result<()> {
+    let state = state.clone();
     let idle_timeout = std::time::Duration::from_secs(WS_IDLE_TIMEOUT_SECS);
     let mut idle_check =
         tokio::time::interval(std::time::Duration::from_secs(WS_IDLE_CHECK_SECS));
@@ -5080,9 +5601,8 @@ async fn run_plugin_session(
     // otherwise queue up multiple ticks back-to-back and kill the loop).
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // A4/M14: sweep `pending_applies` for pushes that never got a `FileApplied`
-    // (old plugin / lost frame) and advance them past the timeout. Runs on its
-    // own short cadence so the fallback latency is a few seconds, not the 30s
-    // idle-check period.
+    // or were NAKed, and re-push them. Runs on its own short cadence so the
+    // retry latency is a few seconds, not the 30s idle-check period.
     let mut apply_sweep =
         tokio::time::interval(std::time::Duration::from_secs(APPLY_SWEEP_CHECK_SECS));
     apply_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5093,31 +5613,32 @@ async fn run_plugin_session(
     let mut limiter_last_refill = std::time::Instant::now();
     loop {
         tokio::select! {
-            msg = bcast_rx.recv() => match msg {
-                Ok(m) => {
-                    if let Err(e) = write_frame(&mut writer, &m).await {
-                        warn!(%peer, error = ?e, "send failed; dropping client");
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    // The broadcast ring overran this client. Events are gone
-                    // from `bcast_rx`, but `record_delta` stored every one in
-                    // `pending_deltas` under the same write lock as the send,
-                    // so closing here triggers the plugin's Reconnect, which
-                    // resumes with the current session_id and drains the
-                    // missed frames via `Resumed`. If `pending_deltas` itself
-                    // overflowed (>MAX_PENDING_DELTAS), `record_delta` will
-                    // have rotated the session_id and the resume falls back to
-                    // a full bootstrap — also correct.
-                    warn!(
-                        %peer,
-                        skipped = n,
-                        "broadcast lag; closing client to force resume from pending_deltas"
-                    );
+            changed = outbox_rx.changed() => {
+                if changed.is_err() {
                     break;
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                let (frames, last) = state
+                    .read()
+                    .await
+                    .frames_after(delivered.load(std::sync::atomic::Ordering::Acquire), session);
+                let sent = tokio::select! {
+                    sent = async {
+                        for frame in frames {
+                            write_frame(writer, &frame).await?;
+                        }
+                        anyhow::Ok(())
+                    } => sent,
+                    () = evict.notified() => Err(anyhow::anyhow!("plugin fell too far behind the outbox")),
+                };
+                if let Err(e) = sent {
+                    warn!(%peer, error = ?e, "send failed; dropping client");
+                    break;
+                }
+                delivered.store(last, std::sync::atomic::Ordering::Release);
+            },
+            () = evict.notified() => {
+                warn!(%peer, "plugin fell too far behind the outbox; closing so it re-bootstraps");
+                break;
             },
             incoming = reader.next() => match incoming {
                 None | Some(Ok(Message::Close(_))) => break,
@@ -5126,41 +5647,39 @@ async fn run_plugin_session(
                     break;
                 }
                 Some(Ok(frame)) => {
+                    let _busy = Busy::new();
                     last_activity = std::time::Instant::now();
                     // Refill the token bucket using elapsed wall-clock,
-                    // then consume one token. A starved bucket means we
-                    // received >RATE_LIMIT_PER_SEC frames in the last
-                    // second — way past anything organic, almost
-                    // certainly a buggy or hostile client. Drop the
-                    // frame with a warn instead of letting it dominate
-                    // the daemon's main loop.
-                    let now = std::time::Instant::now();
-                    let elapsed = now
-                        .duration_since(limiter_last_refill)
-                        .as_secs_f64();
-                    limiter_tokens = (limiter_tokens
-                        + elapsed * RATE_LIMIT_PER_SEC)
-                        .min(RATE_LIMIT_CAPACITY);
-                    limiter_last_refill = now;
-                    if limiter_tokens < 1.0 {
-                        warn!(
-                            %peer,
-                            cap = RATE_LIMIT_PER_SEC,
-                            "client frame dropped: per-connection rate limit exceeded"
-                        );
-                        continue;
+                    // then consume one token.
+                    // AVISO: a starved bucket must stall the reader, never `continue`; a dropped plugin frame is a lost Studio edit.
+                    loop {
+                        let now = std::time::Instant::now();
+                        limiter_tokens = (limiter_tokens
+                            + now.duration_since(limiter_last_refill).as_secs_f64() * RATE_LIMIT_PER_SEC)
+                            .min(RATE_LIMIT_CAPACITY);
+                        limiter_last_refill = now;
+                        if limiter_tokens >= 1.0 {
+                            break;
+                        }
+                        debug!(%peer, cap = RATE_LIMIT_PER_SEC, "throttling client: per-connection rate limit reached");
+                        tokio::time::sleep(Duration::from_secs_f64((1.0 - limiter_tokens) / RATE_LIMIT_PER_SEC)).await;
                     }
                     limiter_tokens -= 1.0;
                     let mut reply: Option<ServerMsg> = None;
-                    let dispatched =
-                        dispatch_client_frame(&state, &sessions, &frame, &bcast_tx, &mut reply).await;
+                    let dispatched = PLUGIN_SESSION
+                        .scope(
+                            session.to_owned(),
+                            dispatch_client_frame(&state, sessions, &frame, bcast_tx, &mut reply),
+                        )
+                        .await;
                     if let Some(msg) = reply
-                        && let Err(e) = write_frame(&mut writer, &msg).await
+                        && let Err(e) = write_frame(writer, &msg).await
                     {
                         warn!(%peer, error = ?e, "send failed; dropping client");
                         break;
                     }
                     if let Err(e) = dispatched
+                        && !e.chain().any(<dyn std::error::Error>::is::<BackupFailed>)
                     {
                         warn!(%peer, error = ?e, "client frame handling failed");
                         // Surface the failure to the plugin dock instead of
@@ -5169,7 +5688,7 @@ async fn run_plugin_session(
                         // refusing, deadlock recovery, etc.) is invisible.
                         broadcast_server_msg(
                             &state,
-                            &bcast_tx,
+                            bcast_tx,
                             ServerMsg::SyncError {
                                 kind: SyncErrorKind::HandlerFailed,
                                 path: String::new(),
@@ -5202,14 +5721,12 @@ async fn run_plugin_session(
                 // Studio-direction push within a round-trip, so this normally
                 // finds nothing; it only fires for a pre-A4 plugin that never
                 // sends FileApplied, or a genuinely lost ACK.
-                if let Err(e) = sweep_pending_applies(&state).await {
+                if let Err(e) = sweep_pending_applies(&state, bcast_tx).await {
                     warn!(%peer, error = ?e, "sweep_pending_applies failed");
                 }
             }
         }
     }
-
-    info!(%peer, "plugin disconnected");
     Ok(())
 }
 
@@ -5418,6 +5935,7 @@ async fn start_bulk_sync_preview(
         let request_id = uuid::Uuid::new_v4().to_string();
         let direction_label = direction.label();
         let direction_wire = direction.to_wire();
+        let ambiguous_names = guard.pair_escaped_names();
         let mut paths: HashSet<&String> = HashSet::new();
         paths.extend(guard.tree_studio.keys());
         paths.extend(guard.tree_fs.keys());
@@ -5428,42 +5946,40 @@ async fn start_bulk_sync_preview(
         let mut count_studio_only = 0usize;
         let mut count_ide_only = 0usize;
         let mut count_in_sync = 0usize;
+        let mut agreed: Vec<(String, TreeEntry)> = Vec::new();
+        let studio_empty = guard.tree_studio.is_empty();
+        let mut confirmed_now: Vec<String> = Vec::new();
         for path in &paths {
             let studio = guard.tree_studio.get(*path);
             let fs = guard.tree_fs.get(*path);
-            match (studio, fs) {
-                (Some(s), Some(f)) => {
-                    if s.sha256 != f.sha256 {
-                        count_modified += 1;
-                        entries.push(BulkSyncEntry {
-                            path: (*path).clone(),
-                            status: BulkSyncEntryStatus::Modified,
-                            studio_content: Some(s.content.clone()),
-                            fs_content: Some(f.content.clone()),
-                        });
-                    } else {
+            let base = guard.tree_base.get(*path);
+            let studio_holds_base = studio.zip(base).is_some_and(|(s, b)| s.sha256 == b.sha256);
+            if studio_holds_base && guard.unconfirmed_base.contains(*path) {
+                confirmed_now.push((*path).clone());
+            }
+            let base_confirmed = !studio_empty && (studio_holds_base || !guard.unconfirmed_base.contains(*path));
+            match BulkSyncEntry::new((*path).clone(), studio, fs, base, base_confirmed) {
+                Some(mut entry) => {
+                    if ambiguous_names.contains(*path) {
+                        entry.changed_side = ChangedSide::Unknown;
+                        entry.suggested_action = None;
+                        entry.conflict = true;
+                    }
+                    match entry.status {
+                        BulkSyncEntryStatus::Modified => count_modified += 1,
+                        BulkSyncEntryStatus::StudioOnly => count_studio_only += 1,
+                        BulkSyncEntryStatus::IdeOnly => count_ide_only += 1,
+                    }
+                    entries.push(entry);
+                }
+                None => {
+                    if let Some(f) = fs {
                         count_in_sync += 1;
+                        if base.map(|b| &b.sha256) != Some(&f.sha256) {
+                            agreed.push(((*path).clone(), f.clone()));
+                        }
                     }
                 }
-                (Some(s), None) => {
-                    count_studio_only += 1;
-                    entries.push(BulkSyncEntry {
-                        path: (*path).clone(),
-                        status: BulkSyncEntryStatus::StudioOnly,
-                        studio_content: Some(s.content.clone()),
-                        fs_content: None,
-                    });
-                }
-                (None, Some(f)) => {
-                    count_ide_only += 1;
-                    entries.push(BulkSyncEntry {
-                        path: (*path).clone(),
-                        status: BulkSyncEntryStatus::IdeOnly,
-                        studio_content: None,
-                        fs_content: Some(f.content.clone()),
-                    });
-                }
-                (None, None) => {}
             }
         }
         info!(
@@ -5481,6 +5997,20 @@ async fn start_bulk_sync_preview(
         guard
             .pending_bulk_sync
             .insert(request_id.clone(), direction_label.to_owned());
+        if !confirmed_now.is_empty() {
+            for path in confirmed_now {
+                guard.unconfirmed_base.remove(&path);
+            }
+            persist_base(&guard)?;
+        }
+        if !agreed.is_empty() {
+            for (path, entry) in agreed {
+                guard.pending_applies.remove(&path);
+                guard.unconfirmed_base.remove(&path);
+                guard.tree_base.insert(path, entry);
+            }
+            persist_base(&guard)?;
+        }
         (request_id, direction_wire, entries)
     };
     broadcast_server_msg(
@@ -5661,7 +6191,10 @@ async fn apply_bulk_resolution(
     // are cheap (TreeEntry is small) and keep the subsequent `apply_outcome`
     // call working on a stable view even if the watcher fires mid-resolution.
     let (studio, fs) = {
-        let guard = state.read().await;
+        let mut guard = state.write().await;
+        if !matches!(action, BulkSyncAction::Skip) {
+            guard.pending_conflicts.remove(path);
+        }
         (guard.tree_studio.get(path).cloned(), guard.tree_fs.get(path).cloned())
     };
     match action {
@@ -5946,12 +6479,13 @@ async fn dispatch_client_frame(
         }
         ClientMsg::SessionEnd {} => {
             // Plugin announced clean shutdown (Studio reload, dock close,
-            // place close). Rotate the session id immediately so the next
-            // reconnect is forced through a full handshake instead of
-            // attempting a resume that would replay deltas at instances
-            // the new plugin instance does not know about.
-            let mut guard = state.write().await;
-            guard.rotate_session_id("plugin SessionEnd received");
+            // place close). Forget its session so the next reconnect is
+            // forced through a full handshake instead of attempting a resume
+            // that would replay deltas at instances the new plugin instance
+            // does not know about.
+            if let Ok(session) = PLUGIN_SESSION.try_with(Clone::clone) {
+                state.write().await.end_plugin_session(&session);
+            }
             Ok(())
         }
         ClientMsg::Ping { seq } => {
@@ -5961,11 +6495,11 @@ async fn dispatch_client_frame(
         ClientMsg::FileApplied { path, sha256 } => {
             // A4/M14 apply-ACK: the plugin confirmed applying a Studio-direction
             // push. Advance tree_base/tree_studio now that both sides agree.
-            handle_file_applied(state, path, sha256).await
+            handle_file_applied(state, path, sha256, bcast_tx).await
         }
         ClientMsg::FileApplyFailed { path, reason } => {
-            // A4/M14 apply-NAK: Studio could not apply. Drop the pending apply
-            // (base stays put) and surface the failure instead of swallowing it.
+            // A4/M14 apply-NAK: Studio could not apply. Base stays put; the push
+            // is retried, and a SyncError surfaces once retries run out.
             handle_file_apply_failed(state, path, reason, bcast_tx).await
         }
         ClientMsg::Shutdown {} => {
@@ -6488,10 +7022,13 @@ async fn broadcast_server_msg(
     ) {
         guard.mark_sourcemap_dirty();
     }
-    guard.record_delta((*arc).clone());
-    // If no receivers exist (no clients connected), broadcast returns an
-    // error — ignore it, the buffered copy is what counts for resume.
+    guard.publish(None, arc.clone());
     let _ = bcast_tx.send(arc);
+}
+
+fn publish_to_other_plugins(guard: &mut ProjectState, msg: ServerMsg) {
+    let origin = PLUGIN_SESSION.try_with(Clone::clone).ok();
+    guard.publish(origin, Arc::new(msg));
 }
 
 fn parse_client_msg(frame: &Message) -> Result<ClientMsg> {
@@ -6552,6 +7089,7 @@ fn server_msg_kind(msg: &ServerMsg) -> &'static str {
         ServerMsg::AuthChallenge { .. } => "auth_challenge",
         ServerMsg::AuthGranted { .. } => "auth_granted",
         ServerMsg::AuthRejected { .. } => "auth_rejected",
+        ServerMsg::AuthOk {} => "auth_ok",
         ServerMsg::DaemonInfo { .. } => "daemon_info",
     }
 }
@@ -6935,12 +7473,7 @@ mod prune_tests {
     // ─── prune_all_empty_subdirs (aggressive sweep) ─────────────────────
 
     #[test]
-    fn aggressive_sweep_drops_meta_only_subtree_inside_packages() {
-        // Real-world Wally / pesde landings users see after a syncback:
-        // a deep Packages/_Index/<pkg>/<sub>/ tree where every leaf carries
-        // an `init.meta.json` but no `.luau`. Conservative skip-by-name
-        // would refuse this tree; the aggressive sweep recognises it as
-        // dead metadata and removes it whole.
+    fn aggressive_sweep_keeps_meta_only_subtree_inside_packages() {
         let (_d, root) = make_root();
         let mount = root.join("src");
         let leaf = mount.join("Packages/_Index/foo@1.0.0/foo");
@@ -6949,9 +7482,8 @@ mod prune_tests {
         touch(&leaf.parent().unwrap().join("init.meta.json"));
         let mount_canon = fs::canonicalize(&mount).expect("canonicalize");
         let removed = prune_all_empty_subdirs_with(&root, &[mount_canon], /*aggressive=*/ true);
-        assert!(removed >= 1, "expected the meta-only tree to be pruned");
-        assert!(!mount.join("Packages").exists(), "Packages/ should be gone");
-        assert!(mount.exists(), "mount itself preserved");
+        assert_eq!(removed, 0);
+        assert!(leaf.join("init.meta.json").exists());
     }
 
     #[test]
@@ -6973,21 +7505,17 @@ mod prune_tests {
     }
 
     #[test]
-    fn aggressive_sweep_drops_dir_with_no_luau_even_if_other_files_present() {
-        // The user explicitly asked: any directory whose subtree has no
-        // descendant `.luau` / `.lua` file should be pruned, regardless
-        // of incidental sentinel files (`.gitkeep`, README placeholders,
-        // package-manager metadata). That matches what Rojo / Argon
-        // emit on the disk side.
+    fn aggressive_sweep_keeps_dir_with_no_luau_but_other_files() {
         let (_d, root) = make_root();
         let mount = root.join("src");
-        let dir = mount.join("scaffolding");
+        let dir = mount.join("Models");
         fs::create_dir_all(&dir).expect("mkdir");
-        touch(&dir.join("README.md"));
+        touch(&dir.join("Car.rbxm"));
         touch(&dir.join(".gitkeep"));
         let mount_canon = fs::canonicalize(&mount).expect("canonicalize");
         let _ = prune_all_empty_subdirs_with(&root, &[mount_canon], /*aggressive=*/ true);
-        assert!(!dir.exists(), "directory without code should have been pruned");
+        assert!(dir.join("Car.rbxm").exists());
+        assert!(dir.join(".gitkeep").exists());
     }
 
     #[test]
@@ -7169,9 +7697,83 @@ mod bulk_tests {
     /// trees must drive the ACK the same way a live plugin would.
     async fn ack(env: &Env, path: &str, content: &str) {
         let sha = yeet_daemon::state::sha256_hex(content.as_bytes());
-        handle_file_applied(&env.state, path.to_owned(), sha)
+        handle_file_applied(&env.state, path.to_owned(), sha, &env.bcast_tx)
             .await
             .expect("apply ack");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_preview_says_which_side_moved_since_base_and_only_suggests_non_destructive_moves() {
+        let env = make_env(&[
+            ("src/DiskEdit.luau", "disk"),
+            ("src/StudioEdit.luau", "a"),
+            ("src/Both.luau", "disk"),
+            ("src/NoBase.luau", "disk"),
+            ("src/NewDisk.luau", "a"),
+            ("src/GoneInStudio.luau", "a"),
+        ])
+        .await;
+        let entry = |c: &str| TreeEntry {
+            kind: ScriptKind::ModuleScript,
+            content: c.to_owned(),
+            sha256: yeet_daemon::state::sha256_hex(c.as_bytes()),
+        };
+        {
+            let mut guard = env.state.write().await;
+            guard.tree_studio.clear();
+            guard.tree_base.clear();
+            guard.unconfirmed_base.clear();
+            for (path, base, studio) in [
+                ("src/DiskEdit.luau", Some("a"), Some("a")),
+                ("src/StudioEdit.luau", Some("a"), Some("studio")),
+                ("src/Both.luau", Some("a"), Some("studio")),
+                ("src/NoBase.luau", None, Some("studio")),
+                ("src/NewDisk.luau", None, None),
+                ("src/GoneInStudio.luau", Some("a"), None),
+                ("src/NewStudio.luau", None, Some("a")),
+                ("src/GoneOnDisk.luau", Some("a"), Some("a")),
+                ("src/GoneOnDiskEdited.luau", Some("a"), Some("studio")),
+            ] {
+                if let Some(b) = base {
+                    guard.tree_base.insert(path.to_owned(), entry(b));
+                }
+                if let Some(s) = studio {
+                    guard.tree_studio.insert(path.to_owned(), entry(s));
+                }
+            }
+        }
+        let mut rx = env.bcast_tx.subscribe();
+        super::start_bulk_sync_preview(&env.state, &env.bcast_tx, super::BulkDirection::Bootstrap)
+            .await
+            .expect("preview");
+        let preview = drain(&mut rx)
+            .await
+            .into_iter()
+            .find(|m| matches!(m, ServerMsg::BulkSyncPreview { .. }))
+            .expect("preview frame");
+        let json = serde_json::to_value(&preview).expect("json");
+        let rows: std::collections::HashMap<String, serde_json::Value> = json["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|e| (e["path"].as_str().expect("path").to_owned(), e.clone()))
+            .collect();
+        let check = |path: &str, side: &str, action: Option<&str>, conflict: bool| {
+            let row = &rows[path];
+            assert_eq!(row["changed_side"], side, "{path}: {row}");
+            assert_eq!(row["suggested_action"].as_str(), action, "{path}: {row}");
+            assert_eq!(row["conflict"], conflict, "{path}: {row}");
+            assert!(row["status"].is_string(), "{path}: old fields stay");
+        };
+        check("src/DiskEdit.luau", "disk", Some("keep_ide"), false);
+        check("src/StudioEdit.luau", "studio", Some("keep_studio"), false);
+        check("src/Both.luau", "both", None, true);
+        check("src/NoBase.luau", "unknown", None, true);
+        check("src/NewDisk.luau", "disk", Some("pull_to_studio"), false);
+        check("src/GoneInStudio.luau", "studio", None, false);
+        check("src/NewStudio.luau", "studio", Some("push_to_ide"), false);
+        check("src/GoneOnDisk.luau", "disk", None, false);
+        check("src/GoneOnDiskEdited.luau", "both", None, true);
     }
 
     // ─── KeepStudio: Studio content overwrites disk ──────────────────────
@@ -7577,12 +8179,14 @@ mod fs_removed_pending_tests {
     /// `tree_studio` only advance once the plugin confirms the apply. Tests that
     /// assert the advanced trees drive the ACK the same way a live plugin would.
     async fn ack(state: &SharedState, path: &str, content: &str) {
-        handle_file_applied(state, path.to_owned(), sha256_hex(content.as_bytes()))
+        let (bcast_tx, _) = broadcast::channel(16);
+        handle_file_applied(state, path.to_owned(), sha256_hex(content.as_bytes()), &bcast_tx)
             .await
             .expect("apply ack");
     }
     async fn ack_delete(state: &SharedState, path: &str) {
-        handle_file_applied(state, path.to_owned(), String::new())
+        let (bcast_tx, _) = broadcast::channel(16);
+        handle_file_applied(state, path.to_owned(), String::new(), &bcast_tx)
             .await
             .expect("apply ack (delete)");
     }
@@ -7662,6 +8266,115 @@ mod fs_removed_pending_tests {
     /// spawned by a `Removed` event (see `handle_fs_event`) has run.
     async fn wait_out_pairing_window() {
         tokio::time::sleep(FS_RENAME_PAIR_TTL + Duration::from_millis(400)).await;
+    }
+
+    #[tokio::test]
+    async fn new_half_of_a_move_seen_before_the_old_half_is_still_a_rename() {
+        let env = make_env(&[("src/A/X.luau", "return 'x'")]).await;
+        let mut rx = env.bcast_tx.subscribe();
+        let root = root_of(&env);
+        std::fs::create_dir_all(root.join("src/B")).expect("mkdir B");
+        std::fs::rename(root.join("src/A/X.luau"), root.join("src/B/X.luau")).expect("mv");
+        handle_fs_event(&env.state, FileEvent::Touched(root.join("src/B/X.luau")), &env.bcast_tx)
+            .await
+            .expect("touched");
+        handle_fs_event(&env.state, FileEvent::Removed(root.join("src/A/X.luau")), &env.bcast_tx)
+            .await
+            .expect("removed");
+        wait_out_pairing_window().await;
+        let msgs = drain(&mut rx).await;
+        assert!(
+            msgs.iter().any(|m| matches!(m, ServerMsg::FileRenamed { old_path, new_path, .. }
+                if old_path == "src/A/X.luau" && new_path == "src/B/X.luau")),
+            "expected a FileRenamed; got {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, ServerMsg::FileDeleted { .. } | ServerMsg::FileCreated { .. })),
+            "a move must not reach Studio as delete+create; got {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn folder_rename_with_an_edited_child_keeps_the_renames_and_pushes_the_edit() {
+        let env = make_env(&[
+            ("src/Old/A.luau", "return 'a'"),
+            ("src/Old/B.luau", "return 'b'"),
+            ("src/Old/C.luau", "return 'c'"),
+        ])
+        .await;
+        let mut rx = env.bcast_tx.subscribe();
+        let root = root_of(&env);
+        std::fs::rename(root.join("src/Old"), root.join("src/New")).expect("mv dir");
+        std::fs::write(root.join("src/New/A.luau"), "return 'a2'").expect("edit");
+        handle_fs_event(&env.state, FileEvent::Touched(root.join("src/New")), &env.bcast_tx)
+            .await
+            .expect("dir touched");
+        let msgs = drain(&mut rx).await;
+        let renamed = msgs
+            .iter()
+            .filter(|m| matches!(m, ServerMsg::FileRenamed { old_path, .. } if old_path.starts_with("src/Old/")))
+            .count();
+        assert_eq!(renamed, 3, "every child must move as a rename; got {msgs:?}");
+        assert!(
+            msgs.iter().any(|m| matches!(m, ServerMsg::FileChanged { path, content, .. }
+                if path == "src/New/A.luau" && content == "return 'a2'")),
+            "the edit made right after the rename must reach Studio; got {msgs:?}"
+        );
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::FileDeleted { .. })), "{msgs:?}");
+    }
+
+    #[tokio::test]
+    async fn branch_switch_between_unrelated_single_module_folders_is_not_a_rename() {
+        let env = make_env(&[("src/Shop/init.luau", "return 'shop'")]).await;
+        let mut rx = env.bcast_tx.subscribe();
+        let root = root_of(&env);
+        std::fs::remove_dir_all(root.join("src/Shop")).expect("rm Shop");
+        std::fs::create_dir_all(root.join("src/Inventory")).expect("mkdir");
+        std::fs::write(root.join("src/Inventory/init.luau"), "return 'inventory'").expect("write");
+        handle_fs_event(&env.state, FileEvent::Touched(root.join("src/Inventory")), &env.bcast_tx)
+            .await
+            .expect("dir touched");
+        let msgs = drain(&mut rx).await;
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::FileRenamed { .. })), "{msgs:?}");
+    }
+
+    #[tokio::test]
+    async fn folders_sharing_names_but_no_content_are_not_a_rename() {
+        let env = make_env(&[
+            ("src/Old/A.luau", "return 'a'"),
+            ("src/Old/B.luau", "return 'b'"),
+            ("src/Old/C.luau", "return 'c'"),
+        ])
+        .await;
+        let mut rx = env.bcast_tx.subscribe();
+        let root = root_of(&env);
+        std::fs::remove_dir_all(root.join("src/Old")).expect("rm Old");
+        std::fs::create_dir_all(root.join("src/New")).expect("mkdir");
+        std::fs::write(root.join("src/New/A.luau"), "return 'a'").expect("write");
+        std::fs::write(root.join("src/New/B.luau"), "return 'other b'").expect("write");
+        std::fs::write(root.join("src/New/C.luau"), "return 'other c'").expect("write");
+        handle_fs_event(&env.state, FileEvent::Touched(root.join("src/New")), &env.bcast_tx)
+            .await
+            .expect("dir touched");
+        let msgs = drain(&mut rx).await;
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::FileRenamed { .. })), "{msgs:?}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_with_the_same_content_is_a_create_not_a_rename() {
+        let env = make_env(&[("src/X.luau", "return 'x'")]).await;
+        let mut rx = env.bcast_tx.subscribe();
+        let root = root_of(&env);
+        std::fs::copy(root.join("src/X.luau"), root.join("src/Y.luau")).expect("cp");
+        handle_fs_event(&env.state, FileEvent::Touched(root.join("src/Y.luau")), &env.bcast_tx)
+            .await
+            .expect("touched");
+        let msgs = drain(&mut rx).await;
+        assert!(
+            msgs.iter().any(|m| matches!(m, ServerMsg::FileCreated { path, .. } if path == "src/Y.luau")),
+            "expected FileCreated for the copy; got {msgs:?}"
+        );
+        assert!(env.state.read().await.tree_fs.contains_key("src/X.luau"));
     }
 
     // ─── A1 core: two same-content deletes must NOT clobber each other ───
@@ -9084,7 +9797,8 @@ mod apply_ack_tests {
 
     use super::{
         delete_on_studio, handle_file_applied, handle_file_apply_failed, handle_studio_changed,
-        push_to_studio, sweep_pending_applies, APPLY_ACK_TIMEOUT_SECS,
+        push_to_studio, sweep_pending_applies, APPLY_ACK_TIMEOUT_SECS, MAX_APPLY_ATTEMPTS,
+        NAK_RETRY_SECS,
     };
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -9150,6 +9864,14 @@ mod apply_ack_tests {
     }
 
     async fn push(env: &Env, path: &str, content: &str) {
+        env.state.write().await.tree_fs.insert(
+            path.to_owned(),
+            yeet_daemon::tree::TreeEntry {
+                kind: ScriptKind::ModuleScript,
+                content: content.to_owned(),
+                sha256: sha256_hex(content.as_bytes()),
+            },
+        );
         push_to_studio(
             &env.state,
             path,
@@ -9198,7 +9920,7 @@ mod apply_ack_tests {
         }
 
         // ACK: both sides advance to the confirmed content, pending clears.
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"), &env.bcast_tx)
             .await
             .expect("ack");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("new"));
@@ -9211,29 +9933,67 @@ mod apply_ack_tests {
         let path = "src/Foo.luau";
         let env = make_env(&[(path, "old")]).await;
         push(&env, path, "new").await;
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"), &env.bcast_tx)
             .await
             .expect("ack");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("new"));
 
         // A duplicate/late ACK for the same push is a no-op: pending already
         // cleared, so nothing is re-applied and base stays put.
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"new"), &env.bcast_tx)
             .await
             .expect("dup ack");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("new"));
         assert!(!env.state.read().await.pending_applies.contains_key(path));
     }
 
-    // ─── A4: a NAK must NOT advance base, and must surface the failure ────
+    // ─── A4: a NAK must NOT advance base; it re-pushes, then surfaces ─────
+
+    fn age(env_state: &mut yeet_daemon::state::ProjectState, path: &str, secs: u64) {
+        let pending = env_state.pending_applies.get_mut(path).expect("pending");
+        pending.since = Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .expect("clock underflow");
+    }
+
+    fn resent(msgs: &[ServerMsg], path: &str) -> usize {
+        msgs.iter()
+            .filter(|m| matches!(m, ServerMsg::FileChanged { path: p, .. } if p == path))
+            .count()
+    }
+
+    fn surfaced(msgs: &[ServerMsg], path: &str) -> bool {
+        msgs.iter().any(|m| {
+            matches!(m, ServerMsg::SyncError { kind: SyncErrorKind::HandlerFailed, path: p, .. }
+                if p == path)
+        })
+    }
 
     #[tokio::test]
-    async fn apply_failed_leaves_base_unadvanced_and_surfaces_error() {
+    async fn apply_failed_retries_then_surfaces_error_without_advancing_base() {
         let path = "src/Foo.luau";
         let env = make_env(&[(path, "old")]).await;
         push(&env, path, "new").await;
-
         let mut rx = env.bcast_tx.subscribe();
+
+        for attempt in 1..MAX_APPLY_ATTEMPTS {
+            handle_file_apply_failed(
+                &env.state,
+                path.to_owned(),
+                "TryBeginRecording returned nil".to_owned(),
+                &env.bcast_tx,
+            )
+            .await
+            .expect("nak");
+            assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
+            assert_eq!(studio_of(&env, path).await.as_deref(), Some("old"));
+            age(&mut *env.state.write().await, path, NAK_RETRY_SECS);
+            sweep_pending_applies(&env.state, &env.bcast_tx).await.expect("sweep");
+            let msgs = drain(&mut rx).await;
+            assert_eq!(resent(&msgs, path), 1, "NAK {attempt} must re-push once; got {msgs:?}");
+            assert!(!surfaced(&msgs, path), "no SyncError while retries remain");
+        }
+
         handle_file_apply_failed(
             &env.state,
             path.to_owned(),
@@ -9241,44 +10001,34 @@ mod apply_ack_tests {
             &env.bcast_tx,
         )
         .await
-        .expect("nak");
-
-        // Base stayed at the old content (no silent advance); the divergence is
-        // still real and will re-detect on the next reconcile.
+        .expect("last nak");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
-        assert_eq!(studio_of(&env, path).await.as_deref(), Some("old"));
         assert!(!env.state.read().await.pending_applies.contains_key(path));
-
-        // The failure is surfaced, not swallowed.
         let msgs = drain(&mut rx).await;
-        let surfaced = msgs.iter().any(|m| {
-            matches!(m, ServerMsg::SyncError { kind: SyncErrorKind::HandlerFailed, path: p, .. }
-                if p == path)
-        });
-        assert!(surfaced, "NAK must broadcast a SyncError; got {msgs:?}");
+        assert!(surfaced(&msgs, path), "the last NAK must broadcast a SyncError; got {msgs:?}");
     }
 
-    // ─── A4: old-plugin timeout fallback advances base without an ACK ─────
+    // ─── A4: an unanswered push is re-pushed, never advanced blindly ─────
 
     #[tokio::test]
-    async fn timeout_fallback_advances_base_for_old_plugin() {
+    async fn timeout_repushes_then_gives_up_without_advancing_base() {
         let path = "src/Foo.luau";
         let env = make_env(&[(path, "old")]).await;
         push(&env, path, "new").await;
+        let mut rx = env.bcast_tx.subscribe();
 
-        // Age the pending entry past the ACK timeout to simulate a pre-A4
-        // plugin that applied the change but never learned to ACK.
-        {
-            let mut g = env.state.write().await;
-            let pending = g.pending_applies.get_mut(path).expect("pending");
-            pending.since = Instant::now()
-                .checked_sub(Duration::from_secs(APPLY_ACK_TIMEOUT_SECS + 5))
-                .expect("clock underflow");
+        for _ in 1..MAX_APPLY_ATTEMPTS {
+            age(&mut *env.state.write().await, path, APPLY_ACK_TIMEOUT_SECS + 1);
+            sweep_pending_applies(&env.state, &env.bcast_tx).await.expect("sweep");
+            assert_eq!(resent(&drain(&mut rx).await, path), 1);
+            assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
         }
-        sweep_pending_applies(&env.state).await.expect("sweep");
-
-        assert_eq!(base_of(&env, path).await.as_deref(), Some("new"));
-        assert_eq!(studio_of(&env, path).await.as_deref(), Some("new"));
+        age(&mut *env.state.write().await, path, APPLY_ACK_TIMEOUT_SECS + 1);
+        sweep_pending_applies(&env.state, &env.bcast_tx).await.expect("sweep");
+        let msgs = drain(&mut rx).await;
+        assert!(surfaced(&msgs, path), "giving up must broadcast a SyncError; got {msgs:?}");
+        assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
+        assert_eq!(studio_of(&env, path).await.as_deref(), Some("old"));
         assert!(!env.state.read().await.pending_applies.contains_key(path));
     }
 
@@ -9290,7 +10040,7 @@ mod apply_ack_tests {
 
         // A just-recorded pending is well inside the timeout — the sweep must
         // not touch it (that would defeat the whole point of waiting for ACK).
-        sweep_pending_applies(&env.state).await.expect("sweep");
+        sweep_pending_applies(&env.state, &env.bcast_tx).await.expect("sweep");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
         assert!(env.state.read().await.pending_applies.contains_key(path));
     }
@@ -9306,7 +10056,7 @@ mod apply_ack_tests {
 
         // The plugin ACKs the OLD push. Its sha no longer matches the pending,
         // so it must be ignored — advancing to v1 would clobber the v2 intent.
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"v1"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"v1"), &env.bcast_tx)
             .await
             .expect("stale ack");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("old"));
@@ -9319,7 +10069,7 @@ mod apply_ack_tests {
         }
 
         // The ACK that matches the current push advances base to v2.
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"v2"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"v2"), &env.bcast_tx)
             .await
             .expect("current ack");
         assert_eq!(base_of(&env, path).await.as_deref(), Some("v2"));
@@ -9331,6 +10081,7 @@ mod apply_ack_tests {
     async fn delete_holds_base_until_ack() {
         let path = "src/Foo.luau";
         let env = make_env(&[(path, "old")]).await;
+        env.state.write().await.tree_fs.remove(path);
         delete_on_studio(&env.state, path, &env.bcast_tx)
             .await
             .expect("delete_on_studio");
@@ -9346,7 +10097,7 @@ mod apply_ack_tests {
         }
 
         // ACK (empty sha for a delete): both trees drop the path.
-        handle_file_applied(&env.state, path.to_owned(), String::new())
+        handle_file_applied(&env.state, path.to_owned(), String::new(), &env.bcast_tx)
             .await
             .expect("ack delete");
         let g = env.state.read().await;
@@ -9408,7 +10159,7 @@ mod apply_ack_tests {
 
         // A late, now-stale ACK for the original push must NOT advance base to
         // "disknew" (which would be the swallow-1 cascade).
-        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"disknew"))
+        handle_file_applied(&env.state, path.to_owned(), sha256_hex(b"disknew"), &env.bcast_tx)
             .await
             .expect("late stale ack");
         assert_eq!(
@@ -9741,5 +10492,50 @@ mod security_tests {
             "fallback port {port} must not be inside the (full) window"
         );
         assert_ne!(port, 0, "the OS must have assigned a real port");
+    }
+}
+
+#[cfg(test)]
+mod base_persist_tests {
+    use super::{flush_base, persist_base};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::RwLock;
+    use yeet_daemon::project::Project;
+    use yeet_daemon::protocol::ScriptKind;
+    use yeet_daemon::state::{sha256_hex, ProjectState, SharedState};
+    use yeet_daemon::tree::{load_base_tree, TreeEntry};
+
+    #[tokio::test]
+    async fn a_base_change_reaches_disk_on_the_next_flush_not_on_every_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"P","tree":{"$className":"DataModel","ServerScriptService":{"$className":"ServerScriptService","$path":"src"}}}"#,
+        )
+        .expect("project");
+        std::fs::create_dir(root.join("src")).expect("src");
+        let project = Project::load(&root.join("default.project.json")).expect("load");
+        let state: SharedState = Arc::new(RwLock::new(
+            ProjectState::bootstrap(root, project, false, false).expect("bootstrap"),
+        ));
+        let entry = TreeEntry {
+            kind: ScriptKind::ModuleScript,
+            content: "return 1".to_owned(),
+            sha256: sha256_hex(b"return 1"),
+        };
+        for _ in 0..3 {
+            let mut guard = state.write().await;
+            guard.tree_base.insert("src/A.luau".to_owned(), entry.clone());
+            persist_base(&guard).expect("mark");
+        }
+        let on_disk = load_base_tree(root).expect("read").expect("present");
+        assert!(on_disk.get("src/A.luau").is_none(), "persist_base must only mark the base dirty");
+        flush_base(&state).await;
+        let on_disk = load_base_tree(root).expect("read").expect("present");
+        assert_eq!(on_disk.get("src/A.luau"), Some(&entry));
+        assert!(!state.read().await.base_dirty.load(Ordering::Acquire));
+        assert!(!root.join(".yeet/base-tree.msgpack.tmp").exists());
     }
 }

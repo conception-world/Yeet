@@ -47,11 +47,11 @@ export type Settings = {
 	-- breadcrumbs (echo decisions, frame sizes, watcher debounce
 	-- ticks). Off keeps the log focused on user-meaningful events.
 	verboseLogging: boolean,
-	-- When true, the BulkSyncPreview dock auto-clicks "Apply Sync"
-	-- on the daemon's default resolutions instead of waiting for
-	-- the user. Intended for headless / CI flows; a typical user
-	-- should leave this off so they review every bulk apply.
+	-- When true, a sync preview whose every row changed on one side only
+	-- and deletes nothing is applied without opening the dock. Anything
+	-- else still waits for the user.
 	autoConfirmBulkSync: boolean,
+	teamCreateOnlyMyEdits: boolean,
 	-- Override for the daemon's WebSocket URL. Default is the same
 	-- localhost port the extension's daemon binds. Devs running a
 	-- second daemon on a custom port can point the plugin at it
@@ -75,6 +75,7 @@ local KEY_AUTO_CONNECT = "yeet_setting_autoConnect"
 local KEY_SKIP_HTTP_CHECK = "yeet_setting_skipHttpEnabledCheck"
 local KEY_VERBOSE = "yeet_setting_verboseLogging"
 local KEY_AUTO_CONFIRM_BULK = "yeet_setting_autoConfirmBulkSync"
+local KEY_TEAM_CREATE_ONLY_MINE = "yeet_setting_teamCreateOnlyMyEdits_v2"
 local KEY_DAEMON_URL = "yeet_setting_daemonUrl"
 
 -- Decodes a value `plugin:GetSetting` returned. Three formats are
@@ -138,6 +139,7 @@ function Settings.load(p: Plugin): Settings
 		skipHttpEnabledCheck = readBool(p, KEY_SKIP_HTTP_CHECK, false),
 		verboseLogging = readBool(p, KEY_VERBOSE, false),
 		autoConfirmBulkSync = readBool(p, KEY_AUTO_CONFIRM_BULK, false),
+		teamCreateOnlyMyEdits = readBool(p, KEY_TEAM_CREATE_ONLY_MINE, false),
 		daemonUrl = readString(p, KEY_DAEMON_URL, DEFAULT_DAEMON_URL),
 	}
 end
@@ -211,6 +213,7 @@ function Settings.save(p: Plugin, s: Settings): SaveResult
 	trySet(KEY_SKIP_HTTP_CHECK, s.skipHttpEnabledCheck, "skipHttpEnabledCheck")
 	trySet(KEY_VERBOSE, s.verboseLogging, "verboseLogging")
 	trySet(KEY_AUTO_CONFIRM_BULK, s.autoConfirmBulkSync, "autoConfirmBulkSync")
+	trySet(KEY_TEAM_CREATE_ONLY_MINE, s.teamCreateOnlyMyEdits, "teamCreateOnlyMyEdits")
 	trySet(KEY_DAEMON_URL, s.daemonUrl, "daemonUrl")
 	return { ok = #errors == 0, errors = errors }
 end
@@ -266,6 +269,7 @@ function Settings.defaults(): Settings
 		skipHttpEnabledCheck = false,
 		verboseLogging = false,
 		autoConfirmBulkSync = false,
+		teamCreateOnlyMyEdits = false,
 		daemonUrl = DEFAULT_DAEMON_URL,
 	}
 end

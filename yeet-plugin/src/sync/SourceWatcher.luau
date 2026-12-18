@@ -91,6 +91,7 @@ type Options = {
 	resolvePath: PathResolver?,
 	isEcho: EchoPredicate,
 	hash: Hasher,
+	isLocalEdit: ((instance: Instance) -> boolean)?,
 }
 
 local SourceWatcher = {}
@@ -106,6 +107,7 @@ type self = {
 	resolvePath: PathResolver?,
 	isEcho: EchoPredicate,
 	hash: Hasher,
+	isLocalEdit: ((instance: Instance) -> boolean)?,
 	destroyed: boolean,
 }
 
@@ -122,6 +124,7 @@ function SourceWatcher.new(opts: Options): SourceWatcher
 		resolvePath = opts.resolvePath,
 		isEcho = opts.isEcho,
 		hash = opts.hash,
+		isLocalEdit = opts.isLocalEdit,
 		destroyed = false,
 	}, SourceWatcher)
 end
@@ -132,6 +135,15 @@ end
 
 function SourceWatcher.setResolvePath(self: SourceWatcher, resolver: PathResolver?)
 	self.resolvePath = resolver
+end
+
+local function fromCollaborator(self: SourceWatcher, instance: Instance, path: string, what: string): boolean
+	local isLocalEdit = self.isLocalEdit
+	if isLocalEdit == nil or isLocalEdit(instance) then
+		return false
+	end
+	self.log(`{path} {what} by a collaborator, not written to disk`)
+	return true
 end
 
 local function readSource(instance: Instance): string?
@@ -325,6 +337,9 @@ function SourceWatcher.track(self: SourceWatcher, path: string, instance: Instan
 			end
 			local finalPath = syncPath(self, entry)
 			if finalPath == nil then
+				return
+			end
+			if fromCollaborator(self, instance, finalPath, "changed") then
 				return
 			end
 			-- Re-check on the raw Source (A12: isEcho byte-length-rejects before

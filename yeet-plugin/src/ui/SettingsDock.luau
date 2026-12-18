@@ -22,6 +22,7 @@ type SettingsT = {
 	skipHttpEnabledCheck: boolean,
 	verboseLogging: boolean,
 	autoConfirmBulkSync: boolean,
+	teamCreateOnlyMyEdits: boolean,
 	daemonUrl: string,
 }
 
@@ -174,10 +175,17 @@ local function SettingsView(props: ViewProps)
 			}),
 			autoConfirm = Roact.createElement(ToggleRow, {
 				label = "Auto-confirm bulk sync",
-				description = "On bootstrap, automatically apply the daemon's default resolutions instead of waiting for the user. Intended for headless / CI flows; keep off if you want to review every bulk apply.",
+				description = "Skip the sync preview when every file changed on one side only. Files changed on both sides, files with no sync base, and deletions still wait for you.",
 				value = s.autoConfirmBulkSync,
 				layoutOrder = 4,
 				onToggle = function(v) props.onChange("autoConfirmBulkSync", v) end,
+			}),
+			teamCreateOnlyMine = Roact.createElement(ToggleRow, {
+				label = "Team Create: sync only my edits",
+				description = "In Team Create, while someone else is in the place, write only your own script edits to disk. A collaborator's edit stays in Studio and is logged; if that script also changes on disk, you get a conflict instead of an overwrite. Creates, renames and deletes always sync.",
+				value = s.teamCreateOnlyMyEdits,
+				layoutOrder = 5,
+				onToggle = function(v) props.onChange("teamCreateOnlyMyEdits", v) end,
 			}),
 		},
 	})

@@ -251,6 +251,7 @@ type self = {
 	-- cached one; the Widget tears the connection down. Optional: absent in
 	-- minimal/test wirings, where the loud log line is the only signal.
 	onProjectRootMismatch: ((expected: string, got: string) -> ())?,
+	onProjectRootAccepted: ((root: string) -> ())?,
 	-- Fired with `ProjectOpened.daemon_id` — the daemon's stable per-project
 	-- identifier. The Widget keys this project's stored auth token on it, so a
 	-- plugin that connected through a manual Daemon URL (never having run a
@@ -281,6 +282,9 @@ type self = {
 	-- minimal/test wirings, in which case the notify helpers are no-ops.
 	onApplied: ApplyConfirmHook?,
 	onApplyFailed: ApplyFailedHook?,
+	syncedSha: { [string]: string },
+	unconfirmedSha: { [string]: string },
+	replaysLeft: number?,
 }
 
 export type Applier = typeof(setmetatable({} :: self, Applier))
@@ -317,12 +321,16 @@ function Applier.new(log: Log): Applier
 		onBootstrapSnapshot = nil :: BootstrapSnapshotHook?,
 		projectRoot = nil :: string?,
 		onProjectRootMismatch = nil :: ((expected: string, got: string) -> ())?,
+		onProjectRootAccepted = nil :: ((root: string) -> ())?,
 		onDaemonId = nil :: ((daemonId: string) -> ())?,
 		pendingEditProbe = nil :: ((path: string) -> (string?, string?))?,
 		liveConnections = {} :: { RBXScriptConnection },
 		applyingDaemonCreate = false,
 		onApplied = nil :: ApplyConfirmHook?,
 		onApplyFailed = nil :: ApplyFailedHook?,
+		syncedSha = {} :: { [string]: string },
+		unconfirmedSha = {} :: { [string]: string },
+		replaysLeft = nil :: number?,
 	}, Applier)
 end
 
@@ -339,6 +347,21 @@ function Applier.setProjectRootMismatchHook(
 	hook: ((expected: string, got: string) -> ())?
 )
 	self.onProjectRootMismatch = hook
+end
+
+function Applier.setProjectRootAcceptedHook(self: Applier, hook: ((root: string) -> ())?)
+	self.onProjectRootAccepted = hook
+end
+
+function Applier.setExpectedProjectRoot(self: Applier, root: string?)
+	self.projectRoot = if root == "" then nil else root
+end
+
+function Applier.sameProjectRoot(a: string, b: string): boolean
+	local function normalize(root: string): string
+		return (root:gsub("\\", "/"):gsub("/+$", ""):lower())
+	end
+	return normalize(a) == normalize(b)
 end
 
 function Applier.setDaemonIdHook(self: Applier, hook: ((daemonId: string) -> ())?)
@@ -537,6 +560,7 @@ local function seatEcho(self: Applier, path: string, hash: string, size: number?
 		self.recentlyAppliedCount += 1
 	end
 	self.recentlyApplied[path] = { hash = hash, sentAt = os.clock(), size = size }
+	self.syncedSha[path] = hash
 	if self.recentlyAppliedCount >= MAX_RECENTLY_APPLIED then
 		local kept = sweepStaleEchos(self)
 		self.log(`recentlyApplied swept: kept {kept} of {MAX_RECENTLY_APPLIED} entries`)
@@ -575,6 +599,7 @@ function Applier.forgetLocalRename(
 		end
 	end
 	forgetEcho(self, oldPath)
+	self.syncedSha[oldPath] = nil
 	seatEcho(self, newPath, hash, size)
 end
 
@@ -622,7 +647,12 @@ local function resetPerSessionState(self: Applier)
 	self.deferredMounts = {}
 	self.fixedClass = {}
 	self.appliedAttributes = {}
+	self.syncedSha = {}
+	self.unconfirmedSha = {}
+	self.replaysLeft = nil
 end
+
+local HASH_SLICE_SEC = 0.008
 
 local function applyProjectOpenedForPreview(self: Applier, project: Project)
 	-- Wipe per-session state the same way the apply path does — the preview
@@ -631,6 +661,7 @@ local function applyProjectOpenedForPreview(self: Applier, project: Project)
 	-- (the legacy re-bootstrap path already cleared them); routing both paths
 	-- through resetPerSessionState keeps them from diverging again.
 	resetPerSessionState(self)
+	self.bootstrapped = false
 
 	self.bootstrapGen += 1
 	local gen = self.bootstrapGen
@@ -644,10 +675,6 @@ local function applyProjectOpenedForPreview(self: Applier, project: Project)
 	self.mappings = result.mappings
 	self.deferredMounts = result.deferred
 	self.fixedClass = result.fixedClass
-	-- Mark as bootstrapped so that `applyFileCreated` / `applyFileChanged` /
-	-- `applyFileDeleted` triggered by the daemon's per-resolution broadcasts
-	-- after `BulkSyncConfirm` aren't rejected with "ignored before bootstrap".
-	self.bootstrapped = true
 
 	-- Package the Studio side for the wire AND populate `fileToInstance`
 	-- in lockstep. Wiring up the discovered instances right here is what
@@ -659,6 +686,7 @@ local function applyProjectOpenedForPreview(self: Applier, project: Project)
 	local snapshot: {
 		{ path: string, kind: ScriptKind, content: string, sha256: string }
 	} = {}
+	local sliceStart = os.clock()
 	for _, entry in result.scripts do
 		local sha = Sha256.hex(entry.studio_content)
 		table.insert(snapshot, {
@@ -670,7 +698,16 @@ local function applyProjectOpenedForPreview(self: Applier, project: Project)
 		self.fileToInstance[entry.path] = entry.instance
 		self.instanceToPath[entry.instance] = entry.path
 		registerTracked(self, entry.path, entry.instance, sha, #entry.studio_content)
+		if os.clock() - sliceStart > HASH_SLICE_SEC then
+			task.wait()
+			sliceStart = os.clock()
+			if gen ~= self.bootstrapGen then
+				self.log("bootstrap: superseded by a newer session; discarded")
+				return
+			end
+		end
 	end
+	self.bootstrapped = true
 
 	self:startLiveWatcher()
 
@@ -758,7 +795,8 @@ local function applyProjectOpened(self: Applier, msg: any)
 	-- corruption. Cache project_root on the first ProjectOpened; on a later one
 	-- that differs, refuse to materialize and signal the Widget to disconnect.
 	-- The cache lives on the Applier (one per Reconnect session), so it spans
-	-- resume/re-bootstrap but resets on a fresh user-initiated connect.
+	-- resume/re-bootstrap. The Widget seeds it with the root this place last
+	-- synced with, unless the user picked a project in the list for this connect.
 	-- The daemon's stable per-project id. Surfaced before the root guard below
 	-- so the Widget can key this project's auth token even on a connection that
 	-- is about to be refused for a root mismatch — the token belongs to the
@@ -773,13 +811,17 @@ local function applyProjectOpened(self: Applier, msg: any)
 	local incomingRoot = msg.project_root
 	if typeof(incomingRoot) == "string" and incomingRoot ~= "" then
 		local cachedRoot = self.projectRoot
-		if cachedRoot == nil then
+		if cachedRoot == nil or Applier.sameProjectRoot(cachedRoot, incomingRoot) then
 			self.projectRoot = incomingRoot
-		elseif cachedRoot ~= incomingRoot then
+			local acceptedHook = self.onProjectRootAccepted
+			if acceptedHook ~= nil then
+				acceptedHook(incomingRoot)
+			end
+		else
 			self.log(
-				`!! project_root changed ({cachedRoot} -> {incomingRoot}); `
-					.. `refusing to materialize a different project into this place. `
-					.. `Disconnect and reconnect to the correct daemon.`
+				`!! this place syncs with {cachedRoot}, but the daemon serves {incomingRoot}. `
+					.. `Nothing was changed. To switch this place to that project, `
+					.. `pick it in the project list and connect.`
 			)
 			local hook = self.onProjectRootMismatch
 			if hook ~= nil then
@@ -899,6 +941,20 @@ end
 -- confirms the DataModel now holds the pushed content (sha echoes it; empty for
 -- a delete); `notifyApplyFailed` reports that the push did NOT land so the daemon
 -- leaves tree_base put and re-detects the divergence.
+local NOT_READY_REASON = "Studio is not ready: the sync preview is not finished"
+
+local function kindFromPath(path: string): ScriptKind?
+	local name = (path:match("([^/]+)$") or path):lower()
+	if name:match("%.server%.luau?$") then
+		return "script"
+	elseif name:match("%.client%.luau?$") then
+		return "local_script"
+	elseif name:match("%.luau?$") then
+		return "module_script"
+	end
+	return nil
+end
+
 local function notifyApplied(self: Applier, path: string, sha256: string)
 	local hook = self.onApplied
 	if hook ~= nil then
@@ -913,9 +969,33 @@ local function notifyApplyFailed(self: Applier, path: string, reason: string)
 	end
 end
 
+local function studioDivergence(self: Applier, path: string, inst: Instance, incomingHash: string?): (string?, string?)
+	local synced = self.syncedSha[path]
+	if synced == nil or not inst:IsA("LuaSourceContainer") then
+		return nil, nil
+	end
+	local source = (inst :: LuaSourceContainer).Source
+	local sha = Sha256.hex(source)
+	if sha == synced or sha == incomingHash then
+		return nil, nil
+	end
+	return source, sha
+end
+
+local function keepStudioVersion(self: Applier, path: string, source: string, sha: string)
+	self.log(`~ {path} (changed in Studio since the last sync; kept Studio's version for a conflict)`)
+	notifyApplyFailed(self, path, "Studio changed since the last sync")
+	seatEcho(self, path, sha, #source)
+	local hook = self.onBootstrapDiverge
+	if hook ~= nil then
+		hook(path, kindFromPath(path) or "module_script", source, sha)
+	end
+end
+
 local function applyFileCreated(self: Applier, msg: any)
 	if not self.bootstrapped then
 		self.log(`ignored FileCreated before bootstrap: {msg.path}`)
+		notifyApplyFailed(self, msg.path, NOT_READY_REASON)
 		return
 	end
 	local snap: FileSnapshot = {
@@ -925,6 +1005,7 @@ local function applyFileCreated(self: Applier, msg: any)
 		sha256 = msg.sha256,
 	}
 	local created: Instance? = nil
+	local priorSource: string? = nil
 	-- Mute the live watcher while WE create the instance: materializeFile
 	-- parents it synchronously, firing `DescendantAdded` before fileToInstance
 	-- is set, so without this the watcher would echo a `file_created` for the
@@ -934,7 +1015,7 @@ local function applyFileCreated(self: Applier, msg: any)
 	local prevApplying = self.applyingDaemonCreate
 	self.applyingDaemonCreate = true
 	local ok, err = withRecording("YeetFileCreated", function()
-		created = TreeBuilder.materializeFile(snap, self.mappings, self.fixedClass, self.deferredMounts)
+		created, priorSource = TreeBuilder.materializeFile(snap, self.mappings, self.fixedClass, self.deferredMounts)
 		if created ~= nil then
 			self.fileToInstance[snap.path] = created
 			self.instanceToPath[created] = snap.path
@@ -946,7 +1027,17 @@ local function applyFileCreated(self: Applier, msg: any)
 		notifyApplyFailed(self, snap.path, `create failed: {err}`)
 		return
 	end
-	if created ~= nil then
+	if created ~= nil and priorSource ~= nil then
+		local studioSource: string = priorSource
+		local studioSha = Sha256.hex(studioSource)
+		registerTracked(self, snap.path, created, studioSha, #studioSource)
+		self.log(`+ {snap.path} (a different script already exists in Studio; kept it)`)
+		notifyApplyFailed(self, snap.path, "a different script already exists in Studio at this path")
+		local hook = self.onBootstrapDiverge
+		if hook ~= nil then
+			hook(snap.path, snap.kind, studioSource, studioSha)
+		end
+	elseif created ~= nil then
 		registerTracked(self, snap.path, created, snap.sha256, #snap.content)
 		self.log(`+ {snap.path}`)
 		notifyApplied(self, snap.path, snap.sha256)
@@ -959,12 +1050,24 @@ end
 local function applyFileChanged(self: Applier, msg: any)
 	if not self.bootstrapped then
 		self.log(`ignored FileChanged before bootstrap: {msg.path}`)
+		notifyApplyFailed(self, msg.path, NOT_READY_REASON)
 		return
 	end
 	local inst = self.fileToInstance[msg.path]
+	local tracked: Instance? = inst
+	local inferredKind = if tracked == nil then kindFromPath(msg.path) else nil
+	if inferredKind ~= nil then
+		applyFileCreated(self, {
+			path = msg.path,
+			kind = inferredKind,
+			content = msg.content,
+			sha256 = msg.sha256,
+		})
+		return
+	end
 	if inst == nil then
-		-- Unknown path: we can't re-materialize without the `kind` field,
-		-- which FileChanged doesn't carry. Logged so the mismatch surfaces.
+		-- Unknown non-script path: no kind can be inferred from the file name,
+		-- so it cannot be materialized here. Logged so the mismatch surfaces.
 		-- A4: NAK so the daemon does NOT believe this synced — this is the
 		-- `fileToInstance[path]==nil` swallow the finding is about.
 		self.log(`~ {msg.path} (unknown; skipped)`)
@@ -1015,6 +1118,12 @@ local function applyFileChanged(self: Applier, msg: any)
 			return
 		end
 	end
+	local studioSource, studioSha = studioDivergence(self, msg.path, inst, hash)
+	if studioSource ~= nil and studioSha ~= nil then
+		keepStudioVersion(self, msg.path, studioSource, studioSha)
+		return
+	end
+	local previousSynced = self.syncedSha[msg.path]
 	-- Seat the hash BEFORE the assignment: `GetPropertyChangedSignal` fires
 	-- synchronously during the write, and the watcher will read
 	-- `recentlyApplied` inside that callback.
@@ -1026,13 +1135,35 @@ local function applyFileChanged(self: Applier, msg: any)
 		self.log(`~ {msg.path}`)
 		notifyApplied(self, msg.path, hash)
 	else
+		self.syncedSha[msg.path] = previousSynced
 		self.log(`change failed {msg.path}: {err}`)
 		notifyApplyFailed(self, msg.path, `change failed: {err}`)
 	end
 end
 
+local function pruneEmptyFolders(self: Applier, from: Instance?)
+	local mounts: { [Instance]: true } = {}
+	for _, mount in self.mappings do
+		mounts[mount] = true
+	end
+	local cursor = from
+	while
+		cursor ~= nil
+		and TreeBuilder.createdFolders[cursor]
+		and not mounts[cursor]
+		and cursor.ClassName == "Folder"
+		and #cursor:GetChildren() == 0
+	do
+		local parent = cursor.Parent
+		TreeBuilder.createdFolders[cursor] = nil
+		cursor:Destroy()
+		cursor = parent
+	end
+end
+
 local function applyFileDeleted(self: Applier, msg: any)
 	if not self.bootstrapped then
+		notifyApplyFailed(self, msg.path, NOT_READY_REASON)
 		return
 	end
 	local inst = self.fileToInstance[msg.path]
@@ -1043,15 +1174,23 @@ local function applyFileDeleted(self: Applier, msg: any)
 		notifyApplied(self, msg.path, "")
 		return
 	end
+	local studioSource, studioSha = studioDivergence(self, msg.path, inst, nil)
+	if inst.Parent ~= nil and studioSource ~= nil and studioSha ~= nil then
+		keepStudioVersion(self, msg.path, studioSource, studioSha)
+		return
+	end
 	local hook = self.onUntracked
 	if hook ~= nil then
 		hook(msg.path)
 	end
 	forgetEcho(self, msg.path)
 	local ok, err = withRecording("YeetFileDeleted", function()
+		local parent = inst.Parent
 		inst:Destroy()
+		pruneEmptyFolders(self, parent)
 		self.fileToInstance[msg.path] = nil
 		self.instanceToPath[inst] = nil
+		self.syncedSha[msg.path] = nil
 	end)
 	if ok then
 		self.log(`- {msg.path}`)
@@ -1117,6 +1256,7 @@ local function resolveRenameContainer(self: Applier, path: string): Instance?
 			local fresh = Instance.new("Folder")
 			fresh.Name = childName
 			fresh.Parent = container
+			TreeBuilder.createdFolders[fresh] = true
 			container = fresh
 		end
 	end
@@ -1132,6 +1272,7 @@ end
 local function applyFileRenamed(self: Applier, msg: any)
 	if not self.bootstrapped then
 		self.log(`ignored FileRenamed before bootstrap: {msg.old_path}->{msg.new_path}`)
+		notifyApplyFailed(self, msg.new_path, NOT_READY_REASON)
 		return
 	end
 	local oldPath: string = msg.old_path
@@ -1167,10 +1308,14 @@ local function applyFileRenamed(self: Applier, msg: any)
 		})
 		return
 	end
-	seatEcho(self, newPath, hash, #content)
+	local studioSource, studioSha = studioDivergence(self, oldPath, inst, hash)
+	if studioSource == nil then
+		seatEcho(self, newPath, hash, #content)
+	end
 	local newName = TreeBuilder.basenameFor(newPath)
 	local oldDir = dirPortion(oldPath)
 	local newDir = dirPortion(newPath)
+	local oldParent = inst.Parent
 	local ok, err = withRecording("YeetFileRenamed", function()
 		if newName ~= "" and (inst :: any).Name ~= newName then
 			(inst :: any).Name = newName
@@ -1193,10 +1338,11 @@ local function applyFileRenamed(self: Applier, msg: any)
 				self.log(`rename: {newPath} container is the moved instance; parent left unchanged`)
 			elseif inst.Parent ~= target then
 				(inst :: any).Parent = target
+				pruneEmptyFolders(self, oldParent)
 			end
 		end
 		local currentSource = (inst :: LuaSourceContainer).Source
-		if currentSource ~= content then
+		if studioSource == nil and currentSource ~= content then
 			(inst :: LuaSourceContainer).Source = content
 		end
 	end)
@@ -1211,9 +1357,14 @@ local function applyFileRenamed(self: Applier, msg: any)
 	self.fileToInstance[newPath] = inst
 	self.instanceToPath[inst] = newPath
 	forgetEcho(self, oldPath)
+	self.syncedSha[oldPath] = nil
 	self.pendingCollisions[oldPath] = nil
 	self.pendingCollisions[newPath] = nil
 	self.log(`> {oldPath} -> {newPath}`)
+	if studioSource ~= nil and studioSha ~= nil then
+		keepStudioVersion(self, newPath, studioSource, studioSha)
+		return
+	end
 	notifyApplied(self, newPath, hash)
 end
 
@@ -1296,7 +1447,7 @@ end
 -- the daemon. Keeps `recentlyApplied` in sync with the content we just sent,
 -- so the daemon's echoed `file_changed` broadcast (if it ever gets one) is
 -- absorbed cleanly.
-function Applier.recordSelfEdit(self: Applier, path: string, hash: string)
+function Applier.recordSelfEdit(self: Applier, path: string, hash: string, delivered: boolean?)
 	-- `hash` was just computed by SourceWatcher from the live Source and we run
 	-- synchronously before any yield, so #Source still matches it. Seating the
 	-- length lets the next keystroke be rejected as a non-echo without a
@@ -1306,14 +1457,34 @@ function Applier.recordSelfEdit(self: Applier, path: string, hash: string)
 	if inst ~= nil and inst:IsA("LuaSourceContainer") then
 		size = #(inst :: LuaSourceContainer).Source
 	end
+	local previousSynced = self.syncedSha[path]
 	seatEcho(self, path, hash, size)
+	if delivered == false then
+		self.syncedSha[path] = previousSynced
+		self.unconfirmedSha[path] = hash
+	else
+		self.unconfirmedSha[path] = nil
+	end
+end
+
+local function confirmQueuedEdits(self: Applier)
+	self.replaysLeft = nil
+	for path, hash in self.unconfirmedSha do
+		self.syncedSha[path] = hash
+	end
+	table.clear(self.unconfirmedSha)
 end
 
 -- Called by SourceWatcher when the user deletes a tracked script in Studio.
 -- Drops local bookkeeping; the Widget still needs to forward the
 -- `file_deleted` frame separately, because Applier doesn't own the socket.
 function Applier.forgetLocalDelete(self: Applier, path: string)
+	local inst = self.fileToInstance[path]
+	if inst ~= nil then
+		self.instanceToPath[inst] = nil
+	end
 	self.fileToInstance[path] = nil
+	self.syncedSha[path] = nil
 	forgetEcho(self, path)
 end
 
@@ -1324,7 +1495,7 @@ function Applier.hash(_self: Applier, content: string): string
 	return Sha256.hex(content)
 end
 
-function Applier.dispatch(self: Applier, payload: { [string]: any })
+local function route(self: Applier, payload: { [string]: any })
 	local kind = payload["type"]
 	if typeof(kind) ~= "string" then
 		self.log(`dropped msg without 'type': {tostring(kind)}`)
@@ -1343,6 +1514,7 @@ function Applier.dispatch(self: Applier, payload: { [string]: any })
 		else
 			self.log("resumed")
 		end
+		self.replaysLeft = if typeof(replayed) == "number" then replayed else 0
 	elseif kind == "file_created" then
 		applyFileCreated(self, payload)
 	elseif kind == "file_changed" then
@@ -1462,6 +1634,22 @@ function Applier.dispatch(self: Applier, payload: { [string]: any })
 	end
 end
 
+function Applier.dispatch(self: Applier, payload: { [string]: any })
+	route(self, payload)
+	local left = self.replaysLeft
+	if left == nil then
+		return
+	end
+	if payload["type"] ~= "resumed" then
+		left -= 1
+	end
+	if left <= 0 then
+		confirmQueuedEdits(self)
+	else
+		self.replaysLeft = left
+	end
+end
+
 -- Starts listening for new `LuaSourceContainer` descendants under each
 -- `$path`-mapped parent. When a user creates a Script/LocalScript/ModuleScript
 -- in Studio mid-session, this fires `onStudioCreated` so the Widget can tell
@@ -1499,6 +1687,7 @@ local function detectPromotionChain(self: Applier, mapPath: string, mapParent: I
 					self.fileToInstance[newPath] = cursor
 					self.instanceToPath[cursor] = newPath
 					forgetEcho(self, cached)
+					self.syncedSha[cached] = nil
 					seatEcho(self, newPath, sha, #src)
 				end
 			end
@@ -1574,6 +1763,7 @@ local function runDemotionScan(self: Applier, mapPath: string, mapParent: Instan
 		self.fileToInstance[newPath] = instance
 		self.instanceToPath[instance] = newPath
 		forgetEcho(self, cached)
+		self.syncedSha[cached] = nil
 		seatEcho(self, newPath, sha, #src)
 	end
 end

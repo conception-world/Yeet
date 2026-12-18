@@ -37,10 +37,15 @@ export interface BulkSyncFromIdeRequest {
 	readonly type: "bulk_sync_from_ide_request";
 }
 
+export interface ShutdownRequest {
+	readonly type: "shutdown";
+}
+
 export type OutboundFrame =
 	| PickFolderResponse
 	| BulkSyncFromStudioRequest
-	| BulkSyncFromIdeRequest;
+	| BulkSyncFromIdeRequest
+	| ShutdownRequest;
 
 // EventEmitter typings: declare the channel-specific events so callers get
 // completion + parameter types. This is the standard `interface ... extends`
@@ -172,6 +177,10 @@ export class YeetControlChannel extends EventEmitter {
 				// Already closed or in a weird state — nothing actionable.
 			}
 		}
+	}
+
+	isOpen(): boolean {
+		return this.socket?.readyState === WebSocket.OPEN;
 	}
 
 	/// Sends a frame and reports whether it actually went out. When the
@@ -326,6 +335,8 @@ export class YeetControlChannel extends EventEmitter {
 			return;
 		}
 		switch (parsed.type) {
+			case "auth_ok":
+				return;
 			case "open_project_request": {
 				const frame = parsed as OpenProjectRequest;
 				this.emit("open-project", frame.path);

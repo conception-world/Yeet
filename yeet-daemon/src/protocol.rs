@@ -318,6 +318,73 @@ pub struct BulkSyncEntry {
     /// Present whenever disk has a version. Absent for `StudioOnly`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fs_content: Option<String>,
+    pub changed_side: ChangedSide,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_action: Option<BulkSyncAction>,
+    pub conflict: bool,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangedSide {
+    Studio,
+    Disk,
+    Both,
+    Unknown,
+}
+
+impl BulkSyncEntry {
+    pub fn new(
+        path: String,
+        studio: Option<&crate::tree::TreeEntry>,
+        fs: Option<&crate::tree::TreeEntry>,
+        base: Option<&crate::tree::TreeEntry>,
+        base_confirmed: bool,
+    ) -> Option<Self> {
+        let (studio_sha, fs_sha, base_sha) = (
+            studio.map(|e| e.sha256.as_str()),
+            fs.map(|e| e.sha256.as_str()),
+            base.map(|e| e.sha256.as_str()),
+        );
+        let (status, changed_side, suggested_action) = match (studio_sha, fs_sha) {
+            (None, None) => return None,
+            (Some(s), Some(f)) if s == f => return None,
+            (Some(_), Some(_)) if base_sha.is_some() && !base_confirmed => {
+                (BulkSyncEntryStatus::Modified, ChangedSide::Unknown, None)
+            }
+            (Some(_), None) if base_sha.is_some() && !base_confirmed => {
+                (BulkSyncEntryStatus::StudioOnly, ChangedSide::Unknown, Some(BulkSyncAction::PushToIde))
+            }
+            (None, Some(_)) if base_sha.is_some() && !base_confirmed => {
+                (BulkSyncEntryStatus::IdeOnly, ChangedSide::Unknown, Some(BulkSyncAction::PullToStudio))
+            }
+            (Some(s), Some(f)) => match base_sha {
+                None => (BulkSyncEntryStatus::Modified, ChangedSide::Unknown, None),
+                Some(b) if b == s => (BulkSyncEntryStatus::Modified, ChangedSide::Disk, Some(BulkSyncAction::KeepIde)),
+                Some(b) if b == f => (BulkSyncEntryStatus::Modified, ChangedSide::Studio, Some(BulkSyncAction::KeepStudio)),
+                Some(_) => (BulkSyncEntryStatus::Modified, ChangedSide::Both, None),
+            },
+            (Some(s), None) => match base_sha {
+                None => (BulkSyncEntryStatus::StudioOnly, ChangedSide::Studio, Some(BulkSyncAction::PushToIde)),
+                Some(b) if b == s => (BulkSyncEntryStatus::StudioOnly, ChangedSide::Disk, None),
+                Some(_) => (BulkSyncEntryStatus::StudioOnly, ChangedSide::Both, None),
+            },
+            (None, Some(f)) => match base_sha {
+                None => (BulkSyncEntryStatus::IdeOnly, ChangedSide::Disk, Some(BulkSyncAction::PullToStudio)),
+                Some(b) if b == f => (BulkSyncEntryStatus::IdeOnly, ChangedSide::Studio, None),
+                Some(_) => (BulkSyncEntryStatus::IdeOnly, ChangedSide::Both, None),
+            },
+        };
+        Some(Self {
+            path,
+            status,
+            studio_content: studio.map(|e| e.content.clone()),
+            fs_content: fs.map(|e| e.content.clone()),
+            conflict: matches!(changed_side, ChangedSide::Both | ChangedSide::Unknown),
+            changed_side,
+            suggested_action,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -533,6 +600,7 @@ pub enum ServerMsg {
     AuthRejected {
         reason: String,
     },
+    AuthOk {},
     ProjectOpened {
         project: Project,
         initial_files: Vec<FileSnapshot>,
@@ -848,6 +916,37 @@ pub fn is_init_filename(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_changed_side_never_suggests_an_overwrite_or_delete() {
+        let entry = |c: &str| crate::tree::TreeEntry {
+            kind: ScriptKind::ModuleScript,
+            content: c.to_owned(),
+            sha256: c.to_owned(),
+        };
+        let sides = [None, Some(entry("a")), Some(entry("b")), Some(entry("c"))];
+        for studio in &sides {
+            for fs in &sides {
+                for base in &sides {
+                    for confirmed in [false, true] {
+                        let Some(e) = BulkSyncEntry::new("p".into(), studio.as_ref(), fs.as_ref(), base.as_ref(), confirmed) else {
+                            continue;
+                        };
+                        if e.changed_side == ChangedSide::Unknown {
+                            assert!(
+                                !matches!(
+                                    e.suggested_action,
+                                    Some(BulkSyncAction::KeepStudio | BulkSyncAction::KeepIde | BulkSyncAction::DeleteFromIde | BulkSyncAction::DeleteFromStudio)
+                                ),
+                                "{studio:?} {fs:?} {base:?} {confirmed} -> {:?}",
+                                e.suggested_action
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn classifies_suffixes() {

@@ -135,9 +135,10 @@ fn record_inner(project_root: &Path, entry: &Entry<'_>) -> std::io::Result<()> {
 /// callers don't have to remember the format.
 pub fn now_rfc3339() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    rfc3339_at(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default())
+}
+
+pub fn rfc3339_at(dur: std::time::Duration) -> String {
     // Hand-rolled to avoid pulling chrono just for this. RFC3339 with
     // millisecond precision: 2026-04-27T15:32:14.123Z.
     let secs = dur.as_secs() as i64;

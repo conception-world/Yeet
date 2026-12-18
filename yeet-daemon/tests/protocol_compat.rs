@@ -156,17 +156,8 @@ async fn floor_version_is_accepted() -> Result<()> {
     Ok(())
 }
 
-/// Burst >RATE_LIMIT_CAPACITY frames within <1s. The bucket starts full
-/// (100 tokens) and refills at 100/s, so a burst of 200 pings sent
-/// back-to-back exhausts the bucket — about half should be dropped
-/// without crashing the daemon.
-///
-/// Note: we count Pongs rather than asserting "exactly N dropped"
-/// because the bucket math depends on wall-clock timing of the send +
-/// processing loop, which is flaky to assert tightly. The contract
-/// being pinned is "rate limiter doesn't crash and DOES drop some".
 #[tokio::test(flavor = "multi_thread")]
-async fn rate_limited_burst_drops_some_pongs_without_crashing() -> Result<()> {
+async fn burst_above_the_rate_limit_is_throttled_not_dropped() -> Result<()> {
     let daemon = spawn_test_daemon(&[("src/A.luau", "v1")])?;
     let mut plugin = connect_as(&daemon, "plugin").await?;
     let _ = next_matching(&mut plugin, Duration::from_secs(3), |v| {
@@ -174,50 +165,30 @@ async fn rate_limited_burst_drops_some_pongs_without_crashing() -> Result<()> {
     })
     .await?;
 
-    // Send 250 pings as fast as possible. The rate limit (100 tokens
-    // capacity, 100/s refill) should cause some to be dropped.
-    let burst_size = 250_u64;
-    for seq in 0..burst_size {
-        send_json(&mut plugin, json!({"type": "ping", "seq": seq})).await?;
-    }
-
-    // Drain pongs for up to 3s, count how many we received. Anything
-    // less than `burst_size` proves the limiter dropped frames; we
-    // don't assert a tight upper bound because token refill during the
-    // drain itself adds capacity unpredictably.
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let burst_size = 3000_u64;
+    let (mut tx, mut plugin) = plugin.split();
+    let sender = tokio::spawn(async move {
+        for seq in 0..burst_size {
+            tx.send(Message::Text(json!({"type": "ping", "seq": seq}).to_string())).await?;
+        }
+        anyhow::Ok(tx)
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut got = 0_u64;
-    while std::time::Instant::now() < deadline {
-        let remaining = deadline
-            .checked_duration_since(std::time::Instant::now())
-            .unwrap_or(Duration::ZERO);
-        let step = Duration::from_millis(150).min(remaining);
-        match tokio::time::timeout(step, plugin.next()).await {
+    while got < burst_size && std::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), plugin.next()).await {
             Ok(Some(Ok(Message::Text(t)))) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-                    if v.get("type").and_then(|s| s.as_str()) == Some("pong") {
-                        got += 1;
-                    }
+                if serde_json::from_str::<serde_json::Value>(&t)
+                    .is_ok_and(|v| v.get("type").and_then(|s| s.as_str()) == Some("pong"))
+                {
+                    got += 1;
                 }
             }
             Ok(Some(Ok(_))) => {}
-            Ok(Some(Err(_))) | Ok(None) => break,
-            Err(_) => {
-                if got > 0 {
-                    break;
-                }
-            }
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
         }
     }
-    assert!(
-        got > 0,
-        "rate limiter swallowed 100% of frames — bucket appears completely closed"
-    );
-    assert!(
-        got < burst_size,
-        "rate limiter let everything through ({got} of {burst_size}) — \
-         the cap is not engaged"
-    );
-    eprintln!("[rate_limit] {got} pongs out of {burst_size} pings");
+    sender.await??;
+    assert_eq!(got, burst_size, "rate limiter dropped {} of {burst_size} frames", burst_size - got);
     Ok(())
 }
