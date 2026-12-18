@@ -50,18 +50,24 @@ function BulkSyncChoices.actionFor(status: string, choice: Choice): Action
 	return "skip"
 end
 
-function BulkSyncChoices.defaultChoice(entry: Entry): Choice?
-	local side = BulkSyncChoices.changedSide(entry)
-	if side == "studio" then
-		return "studio"
-	elseif side == "disk" then
-		return "ide"
-	end
-	return nil
-end
-
 function BulkSyncChoices.isDestructive(action: Action): boolean
 	return action == "delete_from_studio" or action == "delete_from_ide"
+end
+
+function BulkSyncChoices.defaultChoice(entry: Entry): Choice?
+	local side = BulkSyncChoices.changedSide(entry)
+	local choice: Choice
+	if side == "studio" then
+		choice = "studio"
+	elseif side == "disk" then
+		choice = "ide"
+	else
+		return nil
+	end
+	if BulkSyncChoices.isDestructive(BulkSyncChoices.actionFor(entry.status, choice)) then
+		return nil
+	end
+	return choice
 end
 
 function BulkSyncChoices.autoResolutions(entries: { Entry }): { Resolution }?
