@@ -4266,7 +4266,7 @@ async fn handshake(
         // with disk content before the plugin's divergence echo arrives,
         // masking real conflicts. Divergences get discovered when the
         // plugin's TreeBuilder sees mismatches and echoes back.
-        let (initial_files, project) = {
+        let (initial_files, project, open_conflicts) = {
             let guard = state.read().await;
             let out: Vec<FileSnapshot> = guard
                 .tree_fs
@@ -4278,7 +4278,8 @@ async fn handshake(
                     sha256: entry.sha256.clone(),
                 })
                 .collect();
-            (out, guard.project.clone())
+            let open: Vec<FileConflictView> = guard.pending_conflicts.values().map(conflict_to_view).collect();
+            (out, guard.project.clone(), open)
         };
         // Cold-boot still benefits from the sweep: the daemon may have
         // started up against a project where the user previously had
@@ -4291,7 +4292,7 @@ async fn handshake(
             files = initial_files.len(),
             "handshake: cold boot, skipping merge (plugin will echo diverges)"
         );
-        return Ok((Vec::new(), initial_files, project));
+        return Ok((open_conflicts, initial_files, project));
     }
 
     // 2. Merge every path we know about.
@@ -5734,7 +5735,10 @@ async fn apply_bulk_resolution(
     // are cheap (TreeEntry is small) and keep the subsequent `apply_outcome`
     // call working on a stable view even if the watcher fires mid-resolution.
     let (studio, fs) = {
-        let guard = state.read().await;
+        let mut guard = state.write().await;
+        if !matches!(action, BulkSyncAction::Skip) {
+            guard.pending_conflicts.remove(path);
+        }
         (guard.tree_studio.get(path).cloned(), guard.tree_fs.get(path).cloned())
     };
     match action {

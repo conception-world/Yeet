@@ -362,3 +362,55 @@ async fn disk_delete_then_recreate_inside_the_apply_ack_window_keeps_the_script_
     );
     Ok(())
 }
+
+async fn form_conflict(plugin: &mut Plugin, ws: &Workspace) -> Result<()> {
+    ws.write("src/A.luau", b"disk one\n");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    plugin.send(json!({"type": "file_changed", "path": "src/A.luau", "content": "studio one\n", "sha256": sha("studio one\n"), "bootstrap_diverge": true})).await?;
+    plugin.wait_type("conflict_detected", Duration::from_secs(3)).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_conflict_is_sent_again_on_a_new_handshake() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "base\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    form_conflict(&mut plugin, &ws).await?;
+    plugin.close().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut again = Plugin::connect(&daemon.url(), &daemon.token(), None).await?;
+    again.pump(Duration::from_millis(400), Duration::from_secs(2)).await;
+    let resent = again
+        .seen("conflict_detected")
+        .iter()
+        .any(|v| v["conflicts"].as_array().into_iter().flatten().any(|c| c["path"] == "src/A.luau"));
+    assert!(resent, "the open conflict was not sent to the reconnected plugin; the path silently stopped syncing");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_resolution_of_a_conflicted_path_lets_it_sync_again() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "base\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    form_conflict(&mut plugin, &ws).await?;
+    plugin.files.insert("src/A.luau".into(), "studio one\n".into());
+    let preview = plugin.report_snapshot().await?;
+    plugin
+        .send(json!({"type": "bulk_sync_confirm", "request_id": preview["request_id"], "resolutions": [{"path": "src/A.luau", "action": "keep_ide"}]}))
+        .await?;
+    plugin.pump(Duration::from_millis(400), SETTLE).await;
+    assert_eq!(plugin.files.get("src/A.luau").map(String::as_str), Some("disk one\n"));
+    let before = plugin.seen("conflict_detected").len();
+    ws.write("src/A.luau", b"disk two\n");
+    let pushed = plugin
+        .wait_for(Duration::from_secs(3), |v| v["type"] == "file_changed" && v["content"] == "disk two\n")
+        .await;
+    assert!(
+        pushed.is_ok(),
+        "path stayed frozen after its conflict was resolved through the bulk preview; new conflict frames: {}",
+        plugin.seen("conflict_detected").len() - before
+    );
+    Ok(())
+}
