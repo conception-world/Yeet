@@ -100,6 +100,8 @@ export type BuildResult = {
 
 local WALK_FRAME_BUDGET_SEC = 0.008
 
+local createdFolders: { [Instance]: true } = setmetatable({}, { __mode = "k" }) :: any
+
 local function newFrameBudget(): () -> ()
 	local frameStart = os.clock()
 	return function()
@@ -212,6 +214,7 @@ local function ensureContainer(parent: Instance, name: string): Instance
 	local fresh = Instance.new("Folder")
 	fresh.Name = name
 	fresh.Parent = parent
+	createdFolders[fresh] = true
 	return fresh
 end
 
@@ -910,5 +913,6 @@ TreeBuilder.materializeFile = materializeFile
 TreeBuilder.computePath = computePath
 TreeBuilder.isInitFilename = isInitFilename
 TreeBuilder.basenameFor = basenameFor
+TreeBuilder.createdFolders = createdFolders
 
 return TreeBuilder

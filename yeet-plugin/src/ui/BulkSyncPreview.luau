@@ -120,14 +120,15 @@ local defaultChoice = BulkSyncChoices.defaultChoice
 
 local function sideLabel(entry: Entry): (string, Color3)
   local side = BulkSyncChoices.changedSide(entry)
+  local text = BulkSyncChoices.sideText(entry)
   if side == "studio" then
-    return "changed in Studio", theme.colors.accentStudio
+    return text, theme.colors.accentStudio
   elseif side == "disk" then
-    return "changed on disk", theme.colors.accentIde
+    return text, theme.colors.accentIde
   elseif side == "both" then
-    return "changed on both sides", theme.colors.accentDecline
+    return text, theme.colors.accentDecline
   end
-  return "pick a side", theme.colors.accentWarning
+  return text, theme.colors.accentWarning
 end
 
 -- ─── Components ───────────────────────────────────────────────────────────
@@ -808,7 +809,10 @@ end
 
 local function pickAll(self: BulkSyncPreview, choice: Choice)
   for _, entry in self.entries do
-    self.choices[entry.path] = choice
+    local safe = BulkSyncChoices.bulkChoice(entry.status, choice)
+    if safe ~= nil then
+      self.choices[entry.path] = safe
+    end
   end
   self:_rerender()
 end
@@ -1098,11 +1102,9 @@ function BulkSyncPreview.open(
     task.wait(1)
     if not self.gui.Enabled then
       warn(
-        string.format(
-          "[Yeet] BulkSyncPreview.open: gui.Enabled REVERTED to false within 1s — "
-            .. "Studio rejected the visibility request. Try the 'Show Sync' "
-            .. "toolbar button or Reset Plugin Layout."
-        )
+        "[Yeet] BulkSyncPreview.open: gui.Enabled REVERTED to false within 1s — "
+          .. "Studio rejected the visibility request. Try the 'Show Sync' "
+          .. "toolbar button or Reset Plugin Layout."
       )
     end
   end)

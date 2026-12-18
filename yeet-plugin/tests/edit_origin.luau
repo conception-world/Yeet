@@ -83,8 +83,27 @@ local changeHistory = {
 	OnRecordingFinished = newSignal(),
 }
 
+local othersHere = true
 local function newOrigin()
-	return EditOrigin.new({ scriptEditor = scriptEditor, selection = selection, changeHistory = changeHistory, now = now })
+	return EditOrigin.new({
+		scriptEditor = scriptEditor,
+		selection = selection,
+		changeHistory = changeHistory,
+		now = now,
+		othersPresent = function()
+			return othersHere
+		end,
+	})
+end
+
+do
+	local theirs = fakeInstance("Theirs", fakeInstance("Folder"))
+	local origin = newOrigin()
+	othersHere = false
+	check("alone in the place, every edit is mine", origin:isLocal(theirs))
+	othersHere = true
+	check("with a collaborator present, an untouched script is theirs", not origin:isLocal(theirs))
+	origin:destroy()
 end
 
 do
@@ -172,18 +191,57 @@ do
 	check("my source edit is sent", #sent == 1 and sent[1] == "src/A.luau")
 
 	local_ = false
+	a.Source = "mine again"
+	a.signals.Source.Fire()
+	local_ = true
+	task.wait(0.3)
+	check("the origin check waits until the edit settles", #sent == 2)
+
+	local_ = false
 	b.Parent = nil
 	b.AncestryChanged.Fire(b, nil)
-	check("a collaborator's delete is not sent", #deleted == 0)
+	check("a collaborator's delete is still sent", #deleted == 1 and deleted[1] == "src/B.luau")
 	b.Source = "later"
 	b.signals.Source.Fire()
 	task.wait(0.3)
-	check("the script a collaborator removed is no longer watched", #sent == 1)
+	check("the script a collaborator removed is no longer watched", #sent == 2)
 
 	local_ = true
 	a.Parent = nil
 	a.AncestryChanged.Fire(a, nil)
-	check("my delete is sent", #deleted == 1 and deleted[1] == "src/A.luau")
+	check("my delete is sent", #deleted == 2 and deleted[2] == "src/A.luau")
+	watcher:destroy()
+end
+
+do
+	local renamed: { string } = {}
+	local watcher = SourceWatcher.new({
+		log = function() end,
+		onEdit = function()
+			return true
+		end,
+		onDelete = function() end,
+		onRename = function(oldPath: string, newPath: string)
+			table.insert(renamed, oldPath .. ">" .. newPath)
+		end,
+		resolvePath = function(instance: any)
+			return "src/" .. instance.Name .. ".luau", "module_script"
+		end,
+		isEcho = function()
+			return false
+		end,
+		hash = function(s: string)
+			return s
+		end,
+		isLocalEdit = function()
+			return false
+		end,
+	})
+	local c = fakeInstance("C")
+	watcher:track("src/C.luau", c)
+	c.Name = "D"
+	c.signals.Name.Fire()
+	check("a collaborator's rename is still sent", renamed[1] == "src/C.luau>src/D.luau")
 	watcher:destroy()
 end
 

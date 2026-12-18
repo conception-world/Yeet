@@ -17,7 +17,6 @@ local Roact = require(script.Parent.Parent.Packages.Roact)
 local theme = require(script.Parent.theme)
 local Card = require(script.Parent.components.Card)
 local Button = require(script.Parent.components.Button)
-local Badge = require(script.Parent.components.Badge)
 local Heading = require(script.Parent.components.Heading)
 local ScrollList = require(script.Parent.components.ScrollList)
 local DiffView = require(script.Parent.components.DiffView)
@@ -85,7 +84,7 @@ export type Handlers = {
 }
 
 type HunkState = {
-	choice: HunkChoice,
+	choice: HunkChoice?,
 	manualText: string,
 }
 
@@ -186,6 +185,26 @@ end
 
 -- ─── Choice-driven preview (same algorithm, new colours) ──────────────────
 
+local UNDECIDED_PREVIEW = "<choose a side>"
+
+local function undecidedCount(state: FileState): number
+	local count = 0
+	for _, slot in state.choices do
+		if slot.choice == nil then
+			count += 1
+		end
+	end
+	return count
+end
+
+local function deletesFile(conflict: FileConflictView, choice: HunkChoice): boolean
+	local kind = conflict.conflict_kind
+	if kind.kind ~= "delete_vs_edit" then
+		return false
+	end
+	return (kind.deleted == "studio" and choice == "keep_studio") or (kind.deleted == "fs" and choice == "keep_fs")
+end
+
 local function computePreview(state: FileState): string
 	local conflict = state.conflict
 	if conflict.conflict_kind.kind == "delete_vs_edit" then
@@ -195,7 +214,9 @@ local function computePreview(state: FileState): string
 		end
 		local choice = state.choices[hunk.id]
 		local text
-		if choice.choice == "keep_studio" then
+		if choice.choice == nil then
+			return UNDECIDED_PREVIEW
+		elseif choice.choice == "keep_studio" then
 			text = hunk.studio_text
 		elseif choice.choice == "keep_fs" then
 			text = hunk.fs_text
@@ -221,7 +242,9 @@ local function computePreview(state: FileState): string
 	for _, hunk in sorted do
 		local choice = state.choices[hunk.id]
 		local replacement: { string }
-		if choice.choice == "keep_studio" then
+		if choice.choice == nil then
+			replacement = { UNDECIDED_PREVIEW }
+		elseif choice.choice == "keep_studio" then
 			replacement = splitLines(hunk.studio_text)
 		elseif choice.choice == "keep_fs" then
 			replacement = splitLines(hunk.fs_text)
@@ -260,8 +283,10 @@ end
 
 -- ─── Roact components ────────────────────────────────────────────────────
 
-local function choiceColor(choice: HunkChoice): Color3
-	if choice == "keep_studio" then
+local function choiceColor(choice: HunkChoice?): Color3
+	if choice == nil then
+		return theme.colors.accentWarning
+	elseif choice == "keep_studio" then
 		return theme.colors.accentStudio
 	elseif choice == "keep_fs" then
 		return theme.colors.accentIde
@@ -367,7 +392,7 @@ type HunkRowProps = {
 	hunk: ConflictHunk,
 	baseSlice: string,
 	conflict: FileConflictView,
-	choice: HunkChoice,
+	choice: HunkChoice?,
 	layoutOrder: number,
 	onChoose: (HunkChoice) -> (),
 }
@@ -378,16 +403,12 @@ local function HunkRow(props: HunkRowProps)
 	local choiceButton = function(label: string, choice: HunkChoice, order: number)
 		local isActive = props.choice == choice
 		local variant: "primary" | "ghost" | "accept" | "danger"
-		if isActive then
-			if choice == "keep_studio" or choice == "keep_fs" then
-				variant = "primary"
-			elseif choice == "keep_both" then
-				variant = "primary"
-			else
-				variant = "accept"
-			end
-		else
+		if not isActive then
 			variant = "ghost"
+		elseif choice == "manual" then
+			variant = "accept"
+		else
+			variant = "primary"
 		end
 		return Roact.createElement(Button, {
 			text = label,
@@ -474,6 +495,42 @@ local function HunkRow(props: HunkRowProps)
 	})
 end
 
+local function LegendItem(text: string, color: Color3, layoutOrder: number)
+	return Roact.createElement("Frame", {
+		Size = UDim2.fromScale(0, 1),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		LayoutOrder = layoutOrder,
+	}, {
+		layout = Roact.createElement("UIListLayout", {
+			FillDirection = Enum.FillDirection.Horizontal,
+			VerticalAlignment = Enum.VerticalAlignment.Center,
+			Padding = UDim.new(0, theme.spacing.tight),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+		}),
+		dot = Roact.createElement("Frame", {
+			Size = UDim2.fromOffset(8, 8),
+			BackgroundColor3 = color,
+			BorderSizePixel = 0,
+			LayoutOrder = 1,
+		}, {
+			corner = Roact.createElement("UICorner", {
+				CornerRadius = UDim.new(1, 0),
+			}),
+		}),
+		label = Roact.createElement("TextLabel", {
+			Size = UDim2.fromScale(0, 1),
+			AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundTransparency = 1,
+			Text = text,
+			TextColor3 = theme.colors.textMuted,
+			Font = theme.typography.caption.font,
+			TextSize = theme.typography.caption.size,
+			LayoutOrder = 2,
+		}),
+	})
+end
+
 type ViewProps = {
 	visible: boolean,
 	queue: { FileState },
@@ -536,6 +593,7 @@ local function ConflictView(props: ViewProps)
 	end
 
 	local previewText = computePreview(state)
+	local undecided = undecidedCount(state)
 	local previewWidth = math.max(widestLine(previewText) + 12, 200)
 
 	local headerCard = Roact.createElement(Card, {
@@ -595,29 +653,15 @@ local function ConflictView(props: ViewProps)
 			}, {
 				layout = Roact.createElement("UIListLayout", {
 					FillDirection = Enum.FillDirection.Horizontal,
-					Padding = UDim.new(0, theme.spacing.sm),
+					VerticalAlignment = Enum.VerticalAlignment.Center,
+					Padding = UDim.new(0, theme.spacing.lg),
 					SortOrder = Enum.SortOrder.LayoutOrder,
 				}),
-				studio = Roact.createElement(Badge, {
-					text = "Studio",
-					color = theme.colors.accentStudio,
-					layoutOrder = 1,
-				}),
-				ide = Roact.createElement(Badge, {
-					text = "IDE",
-					color = theme.colors.accentIde,
-					layoutOrder = 2,
-				}),
-				both = Roact.createElement(Badge, {
-					text = "Both",
-					color = theme.colors.accentPrimary,
-					layoutOrder = 3,
-				}),
-				manual = Roact.createElement(Badge, {
-					text = "Manual",
-					color = theme.colors.accentAccept,
-					layoutOrder = 4,
-				}),
+				undecided = LegendItem("Not chosen", theme.colors.accentWarning, 1),
+				studio = LegendItem("Studio", theme.colors.accentStudio, 2),
+				ide = LegendItem("IDE", theme.colors.accentIde, 3),
+				both = LegendItem("Both", theme.colors.accentPrimary, 4),
+				manual = LegendItem("Manual", theme.colors.accentAccept, 5),
 			}),
 		},
 	})
@@ -781,9 +825,10 @@ local function ConflictView(props: ViewProps)
 					onClick = props.onLineByLine,
 				}),
 				apply = Roact.createElement(Button, {
-					text = "Apply Resolution",
+					text = if undecided > 0 then `Choose a side for {undecided} hunk(s)` else "Apply resolution",
 					variant = "accept",
 					layoutOrder = 3,
+					disabled = undecided > 0,
 					onClick = props.onApply,
 				}),
 			}),
@@ -1101,7 +1146,7 @@ end
 
 local function defaultChoiceFor(): HunkState
 	return {
-		choice = "keep_studio",
+		choice = nil,
 		manualText = "",
 	}
 end
@@ -1117,27 +1162,34 @@ local function makeFileState(conflict: FileConflictView): FileState
 	}
 end
 
-function ConflictResolver._emitCurrent(self: ConflictResolver)
-	local state = self.queue[self.current]
-	if state == nil then
-		return
-	end
+local function emitState(self: ConflictResolver, state: FileState)
 	local handlers = self.handlers
 	if handlers == nil then
 		return
 	end
 	local wire: { [string]: WireResolution } = {}
 	for hunkId, slot in state.choices do
-		if slot.choice == "manual" then
+		local choice = slot.choice
+		if choice == nil then
+			return
+		elseif choice == "manual" then
 			wire[hunkId] = { choice = "manual", text = slot.manualText }
 		else
-			wire[hunkId] = { choice = slot.choice }
+			wire[hunkId] = { choice = choice }
 		end
 	end
 	handlers.onResolve({
 		path = state.conflict.path,
 		hunks = wire,
 	})
+end
+
+function ConflictResolver._emitCurrent(self: ConflictResolver)
+	local state = self.queue[self.current]
+	if state == nil then
+		return
+	end
+	emitState(self, state)
 end
 
 function ConflictResolver._advance(self: ConflictResolver)
@@ -1156,6 +1208,11 @@ end
 
 function ConflictResolver._onApply(self: ConflictResolver)
 	flushScratch(self)
+	local state = self.queue[self.current]
+	if state == nil or undecidedCount(state) > 0 then
+		self:_rerender()
+		return
+	end
 	self:_emitCurrent()
 	self:_advance()
 	self:_noteActivity()
@@ -1189,19 +1246,20 @@ end
 
 function ConflictResolver._onResolveAll(self: ConflictResolver, choice: HunkChoice)
 	flushScratch(self)
-	while self.queue[self.current] ~= nil do
-		local state = self.queue[self.current]
-		for _, slot in state.choices do
-			slot.choice = choice
-		end
-		self:_emitCurrent()
-		table.remove(self.queue, self.current)
-		if self.current > #self.queue then
-			self.current = #self.queue
+	local kept: { FileState } = {}
+	for _, state in self.queue do
+		if deletesFile(state.conflict, choice) then
+			table.insert(kept, state)
+		else
+			for _, slot in state.choices do
+				slot.choice = choice
+			end
+			emitState(self, state)
 		end
 	end
-	self.current = 0
-	self.gui.Enabled = false
+	self.queue = kept
+	self.current = if #kept > 0 then 1 else 0
+	self.gui.Enabled = #kept > 0
 	closeScratch(self)
 	closeDiffDock(self)
 	self:_noteActivity()

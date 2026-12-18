@@ -5,6 +5,7 @@ export type Sources = {
 	selection: any?,
 	changeHistory: any?,
 	now: () -> number,
+	othersPresent: (() -> boolean)?,
 }
 
 local LOCAL_WINDOW_SEC = 5
@@ -96,6 +97,10 @@ local function recent(stamp: number?, now: number, window: number): boolean
 end
 
 function EditOrigin.isLocal(self: EditOrigin, instance: Instance): boolean
+	local othersPresent = self.sources.othersPresent
+	if othersPresent ~= nil and not othersPresent() then
+		return true
+	end
 	local now = self.sources.now()
 	if
 		recent(self.lastLocalAction, now, LOCAL_WINDOW_SEC)

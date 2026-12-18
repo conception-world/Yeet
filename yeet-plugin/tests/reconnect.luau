@@ -208,6 +208,8 @@ do
 	local handle = loadReconnect(conns).run("ws://a", handlers(log))
 	conns[1].handlers.onOpen()
 	task.wait(10.3)
+	check("a slow daemon gets more than 10 s to answer the hello", not contains(log, "did not answer the hello"))
+	task.wait(20)
 	check("a daemon that never answers the hello times out", contains(log, "did not answer the hello") and contains(log, "reconnecting:1"))
 	handle:close()
 end
@@ -218,8 +220,63 @@ do
 	local handle = loadReconnect(conns).run("ws://a", handlers(log))
 	conns[1].handlers.onOpen()
 	conns[1].handlers.onMessage({ type = "auth_challenge" })
-	task.wait(10.3)
+	task.wait(30.3)
 	check("any daemon frame satisfies the hello timeout", not contains(log, "did not answer the hello"))
+	handle:close()
+end
+
+do
+	local conns: { Conn } = {}
+	local log: { string } = {}
+	local hellos: { string } = {}
+	local handle = loadReconnect(conns).run(
+		"ws://a",
+		handlers(log, {
+			buildHelloPayload = function(sessionId: string?)
+				table.insert(hellos, sessionId or "none")
+				return { type = "hello", session_id = sessionId }
+			end,
+		})
+	)
+	conns[1].handlers.onOpen()
+	conns[1].handlers.onMessage({ type = "project_opened", session_id = "s1" })
+	conns[1].handlers.onClose()
+	for i = 1, 4100 do
+		handle:send({ type = "file_created", path = "p" .. i, content = "x" })
+	end
+	check("an overflowing queue is emptied instead of keeping a partial history", handle:pendingCount() == 3)
+	check("an overflowing queue forgets the session", handle:getSessionId() == nil)
+	task.wait(1.2)
+	conns[2].handlers.onOpen()
+	check("after an overflow the next hello is a full handshake", hellos[2] == "none")
+	handle:close()
+end
+
+do
+	local conns: { Conn } = {}
+	local log: { string } = {}
+	local hellos: { string } = {}
+	local handle = loadReconnect(conns).run(
+		"ws://a",
+		handlers(log, {
+			buildHelloPayload = function(sessionId: string?)
+				table.insert(hellos, sessionId or "none")
+				return { type = "hello", session_id = sessionId }
+			end,
+		})
+	)
+	conns[1].handlers.onOpen()
+	conns[1].handlers.onMessage({ type = "resumed", session_id = "s1", replayed = 0 })
+	for i = 1, 5200 do
+		handle:send({ type = "file_created", path = "p" .. i, content = "x" })
+	end
+	task.wait()
+	check("an overflow while connected drops the connection", conns[1].closed)
+	task.wait(1.2)
+	if conns[2] ~= nil then
+		conns[2].handlers.onOpen()
+	end
+	check("and reconnects with a full handshake", hellos[2] == "none")
 	handle:close()
 end
 

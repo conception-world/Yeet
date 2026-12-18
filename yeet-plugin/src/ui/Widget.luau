@@ -113,7 +113,7 @@ type ApplierHandle = {
   dispatch: (self: ApplierHandle, payload: Payload) -> (),
   hash: (self: ApplierHandle, content: string) -> string,
   isEcho: (self: ApplierHandle, path: string, hash: string) -> boolean,
-  recordSelfEdit: (self: ApplierHandle, path: string, hash: string) -> (),
+  recordSelfEdit: (self: ApplierHandle, path: string, hash: string, delivered: boolean?) -> (),
   forgetLocalDelete: (self: ApplierHandle, path: string) -> (),
   forgetLocalRename: (
     self: ApplierHandle,
@@ -162,7 +162,6 @@ type ApplierHandle = {
   ) -> (),
   setProjectRootAcceptedHook: (self: ApplierHandle, hook: ((root: string) -> ())?) -> (),
   setExpectedProjectRoot: (self: ApplierHandle, root: string?) -> (),
-  setLocalEditFilter: (self: ApplierHandle, filter: ((instance: Instance) -> boolean)?) -> (),
   setPendingEditProbe: (
     self: ApplierHandle,
     probe: ((path: string) -> (string?, string?))?
@@ -803,7 +802,7 @@ function Widget.new(plugin: Plugin, initialSettings: WidgetSettings?): Widget
       skipHttpEnabledCheck = false,
       verboseLogging = false,
       autoConfirmBulkSync = false,
-      teamCreateOnlyMyEdits = true,
+      teamCreateOnlyMyEdits = false,
       daemonUrl = DAEMON_URL,
     },
     onOpenSettings = nil :: (() -> ())?,
@@ -1368,17 +1367,21 @@ function Widget._onConnectPressed(self: Widget)
         selection = game:GetService("Selection"),
         changeHistory = game:GetService("ChangeHistoryService"),
         now = os.clock,
+        othersPresent = function(): boolean
+          return #game:GetService("Players"):GetPlayers() > 1
+        end,
       })
       self.editOrigin = origin
       isLocalEdit = function(instance: Instance): boolean
         return origin:isLocal(instance)
       end
-      self:_appendLog("Team Create: syncing only your edits; collaborators' edits stay in Studio")
+      self:_appendLog(
+        "Team Create: while others are in the place, their script edits stay in Studio; a disk change to such a script raises a conflict"
+      )
     else
       self:_appendLog("Team Create: syncing every edit, including collaborators'")
     end
   end
-  applier:setLocalEditFilter(isLocalEdit)
   local sourceWatcher = SourceWatcher.new({
     log = logger,
     isLocalEdit = isLocalEdit,
@@ -1397,7 +1400,7 @@ function Widget._onConnectPressed(self: Widget)
         -- isEcho keeps the local mirror consistent if a stale daemon
         -- broadcast arrives mid-pause. Report false so the watcher skips its
         -- "-> file_changed" log (nothing went on the wire).
-        applier:recordSelfEdit(path, hash)
+        applier:recordSelfEdit(path, hash, false)
         return false
       end
       local current = self.connection
@@ -1417,7 +1420,7 @@ function Widget._onConnectPressed(self: Widget)
       if sent then
         -- B10: seat the echo only after a successful (or buffered) send, so a
         -- frame that never left keeps recentlyApplied honest.
-        applier:recordSelfEdit(path, hash)
+        applier:recordSelfEdit(path, hash, self.connected)
       else
         -- B10: the socket looked usable but the frame did not go out. Surface
         -- a distinct warning instead of only the generic "error:" line, which
@@ -1734,6 +1737,7 @@ function Widget._onConnectPressed(self: Widget)
         type = "conflict_resolved",
         resolutions = { resolution },
       })
+      self.syncPreview:removeEntry(resolution.path)
     end,
     onCancel = function()
       self:_appendLog("conflict UI cancelled")
@@ -1795,6 +1799,7 @@ function Widget._onConnectPressed(self: Widget)
             -- doesn't keep showing a now-resolved entry. The daemon
             -- removes its pending_conflicts entry on receive.
             self.resolver:removeConflict(applyPath)
+            self.syncPreview:removeEntry(applyPath)
           end,
           onCancel = function(cancelPath)
             self:_appendLog(`line-by-line cancelled: {cancelPath}`)

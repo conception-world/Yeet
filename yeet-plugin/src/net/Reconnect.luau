@@ -74,9 +74,9 @@ local MAX_BACKOFF_SEC = 30
 local HEARTBEAT_SEC = 30
 local HEARTBEAT_TIMEOUT_SEC = 90
 local OPEN_TIMEOUT_SEC = 5
-local HELLO_TIMEOUT_SEC = 10
+local HELLO_TIMEOUT_SEC = 30
 local OUTGOING_BUFFER_CAP = 4096
--- AVISO: keep below RATE_LIMIT_CAPACITY / RATE_LIMIT_PER_SEC in yeet-daemon/src/main.rs; the daemon drops frames above them.
+-- AVISO: keep at or below RATE_LIMIT_CAPACITY / RATE_LIMIT_PER_SEC in yeet-daemon/src/main.rs; the daemon throttles above them, and daemons before the throttle drop frames.
 local SEND_BURST = 1000
 local SEND_PER_SEC = 1000
 
@@ -117,11 +117,12 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 	-- without disturbing causal order across different paths or op types: a
 	-- create/delete/rename recorded between two changes breaks the collapse.
 	local lastIdx: { [string]: number } = {}
-	local overflowWarned = false
 	local retried: { [Payload]: boolean } = {}
 	local tokens = SEND_BURST
 	local refilledAt = os.clock()
 	local pumping = false
+
+	local loseConnection: (gen: number) -> ()
 
 	local function queueSize(): number
 		return tail - head + 1
@@ -156,11 +157,16 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 			end
 		end
 		if queueSize() > OUTGOING_BUFFER_CAP then
-			queue[head] = nil
-			head += 1
-			if not overflowWarned then
-				overflowWarned = true
-				handlers.onError(`outgoing buffer exceeded {OUTGOING_BUFFER_CAP} frames; dropping oldest edits`)
+			table.clear(queue)
+			table.clear(lastIdx)
+			head = 1
+			tail = 0
+			sessionId = nil
+			handlers.onError(
+				`outgoing buffer exceeded {OUTGOING_BUFFER_CAP} frames; dropped them, the next connect runs a full sync`
+			)
+			if liveConn ~= nil then
+				task.defer(loseConnection, connGen)
 			end
 		end
 	end
@@ -170,7 +176,6 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 			head = 1
 			tail = 0
 			table.clear(lastIdx)
-			overflowWarned = false
 		end
 	end
 
@@ -269,7 +274,7 @@ function Reconnect.run(url: string, handlers: Handlers): Handle
 		end)
 	end
 
-	local function loseConnection(gen: number)
+	function loseConnection(gen: number)
 		if gen ~= connGen then
 			return
 		end
