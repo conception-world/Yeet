@@ -19,6 +19,7 @@ local Applier = require(script.Parent.Parent.sync.Applier)
 local SourceWatcher = require(script.Parent.Parent.sync.SourceWatcher)
 local ConflictResolver = require(script.Parent.ConflictResolver)
 local BulkSyncPreview = require(script.Parent.BulkSyncPreview)
+local BulkSyncChoices = require(script.Parent.BulkSyncChoices)
 local MergePicker = require(script.Parent.MergePicker)
 local theme = require(script.Parent.theme)
 -- Used for its wrapped read/write helpers: every plugin setting goes through
@@ -241,6 +242,7 @@ local PLUGIN_VERSION = "0.6.2"
 -- spread across the discovery window, which is what the picker is for.
 local DAEMON_URL = "ws://127.0.0.1:34872"
 local WIDGET_ID = "YeetMain"
+local PREVIEW_TIMEOUT_SEC = 60
 local LOG_LIMIT = 200
 
 -- The pre-multi-place auth-token key. Kept only to delete it once: see
@@ -694,6 +696,7 @@ type self = {
   activeScan: DiscoveryHandle?,
   scanGeneration: number,
   didInitialScan: boolean,
+  previewWaitGen: number,
 }
 
 export type Widget = typeof(setmetatable({} :: self, Widget))
@@ -758,6 +761,7 @@ function Widget.new(plugin: Plugin, initialSettings: WidgetSettings?): Widget
     -- Ensures the automatic "fill the picker on load" scan happens exactly
     -- once, rather than on every Settings save.
     didInitialScan = false,
+    previewWaitGen = 0,
     applier = nil :: ApplierHandle?,
     sourceWatcher = nil :: SourceWatcherHandle?,
     resolver = resolver :: ConflictResolverHandle,
@@ -1630,6 +1634,15 @@ function Widget._onConnectPressed(self: Widget)
       snapshot = snapshot,
     })
     self:_appendLog(`-> studio_snapshot_report ({#snapshot} file(s))`)
+    self.previewWaitGen += 1
+    local waitGen = self.previewWaitGen
+    task.delay(PREVIEW_TIMEOUT_SEC, function()
+      if self.previewWaitGen == waitGen and self.connection == current then
+        self:_appendLog(
+          `!! the daemon sent no sync preview in {PREVIEW_TIMEOUT_SEC} s. It may be older than this plugin: update the daemon, then reconnect.`
+        )
+      end
+    end)
   end)
   self.resolver:setHandlers({
     onResolve = function(resolution)
@@ -1924,6 +1937,26 @@ function Widget._onBulkSyncPreview(self: Widget, payload: Payload)
     return
   end
   local typedEntries: { BulkSyncPreviewEntry } = entries :: any
+  self.previewWaitGen += 1
+  local current = self.connection
+  if current ~= nil and #typedEntries == 0 then
+    current:send({ type = "bulk_sync_cancel", request_id = requestId })
+    self:_appendLog("sync preview: Studio and disk already match")
+    return
+  end
+  if current ~= nil and self.settings.autoConfirmBulkSync then
+    local resolutions = BulkSyncChoices.autoResolutions(typedEntries :: any)
+    if resolutions ~= nil then
+      current:send({
+        type = "bulk_sync_confirm",
+        request_id = requestId,
+        resolutions = resolutions,
+      })
+      self:_appendLog(`sync preview auto-confirmed: {#resolutions} file(s), each keeping the side that changed`)
+      return
+    end
+    self:_appendLog("sync preview needs you: some files changed on both sides, have no sync base, or would be deleted")
+  end
   -- Loud, dedicated log line for the "interface não aparece no bootstrap"
   -- triage. If the user sees this and the dock is still invisible, the
   -- problem is the dock's WidgetGui state in Studio (off-screen position,
