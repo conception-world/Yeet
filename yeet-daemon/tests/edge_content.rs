@@ -227,3 +227,65 @@ async fn studio_script_name_with_a_backslash_does_not_spawn_a_phantom_second_scr
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn escaped_studio_names_stay_consistent_in_the_sourcemap_folders_renames_and_after_delete() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 1")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+
+    plugin.create("src/CON.luau", "return 'con'").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_secs(2)).await;
+    let sourcemap = || ws.read("sourcemap.json").unwrap_or_default();
+    let escaped_in_map = eventually(Duration::from_secs(3), || sourcemap().contains("src/_CON.luau")).await;
+    assert!(escaped_in_map.is_some(), "sourcemap filePaths must name the escaped file; map: {}", sourcemap());
+    assert!(!sourcemap().contains("\"src/CON.luau\""), "sourcemap still names the unescaped path");
+
+    plugin.create("src/Data/A.luau", "return 'upper'").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_secs(2)).await;
+    plugin.create("src/data/B.luau", "return 'lower'").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_secs(2)).await;
+    let dirs: Vec<String> = std::fs::read_dir(ws.abs("src"))?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let holders: Vec<&String> = dirs
+        .iter()
+        .filter(|d| !visible_files_with(&ws, &format!("src/{d}"), "return 'lower'").is_empty())
+        .collect();
+    assert!(
+        holders.len() == 1 && !holders[0].eq_ignore_ascii_case("Data"),
+        "folders Data and data merged into one disk dir; src dirs {dirs:?}, 'lower' lives in {holders:?}"
+    );
+
+    plugin.create("src/Kit/init.luau", "return 'kit'").await?;
+    plugin.create("src/Kit/Child.luau", "return 'child'").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_secs(2)).await;
+    plugin.rename("src/Kit/init.luau", "src/AUX/init.luau", "return 'kit'").await?;
+    plugin.rename("src/Kit/Child.luau", "src/AUX/Child.luau", "return 'child'").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_secs(2)).await;
+    plugin.edit("src/AUX/Child.luau", "return 'child edited'").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_secs(2)).await;
+    let names: Vec<String> = std::fs::read_dir(ws.abs("src"))?.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(
+        !names.iter().any(|n| n.eq_ignore_ascii_case("aux") || n == "Kit"),
+        "a Studio folder renamed to AUX must land on an escaped disk dir; src has {names:?}"
+    );
+    assert_eq!(ws.read("src/_AUX/Child.luau").as_deref(), Some("return 'child edited'"), "src has {names:?}");
+
+    plugin.delete("src/CON.luau").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_secs(2)).await;
+    let aliases = || ws.read(".yeet/name-aliases.json").unwrap_or_default();
+    let pruned = eventually(Duration::from_secs(2), || !aliases().contains("src/CON.luau")).await;
+    assert!(pruned.is_some(), "alias of a deleted script is never pruned: {}", aliases());
+    let phantoms: Vec<String> = plugin
+        .frames
+        .iter()
+        .filter(|v| matches!(v["type"].as_str(), Some("file_created" | "file_deleted" | "file_renamed")))
+        .map(|v| format!("{} {}", v["type"], v["path"].as_str().or(v["new_path"].as_str()).unwrap_or_default()))
+        .filter(|f| !f.starts_with("\"file_renamed\"") || ["_AUX", "_CON", "data_1"].iter().any(|n| f.contains(n)))
+        .collect();
+    assert!(phantoms.is_empty(), "the plugin was told about a disk-only name or a phantom change: {phantoms:?}");
+    Ok(())
+}

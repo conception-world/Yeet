@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use crate::project::Project;
 use crate::protocol::{ScriptKind, classify, is_init_filename};
-use crate::state::{PackageRemap, fs_rel_with};
+use crate::state::{PackageRemap, fs_rel_with, map_through_aliases};
 use crate::tree::Tree;
 
 /// Mutable node while assembling the sourcemap. Children are keyed by instance
@@ -172,6 +172,16 @@ fn under_dir(key: &str, dir: &str) -> Option<String> {
 /// straight off the `src/<Service>` mounts it just wrote).
 #[must_use]
 pub fn build_sourcemap(project: &Project, tree: &Tree, remaps: &[PackageRemap]) -> Value {
+    build_sourcemap_aliased(project, tree, remaps, &BTreeMap::new())
+}
+
+#[must_use]
+pub fn build_sourcemap_aliased(
+    project: &Project,
+    tree: &Tree,
+    remaps: &[PackageRemap],
+    aliases: &BTreeMap<String, String>,
+) -> Value {
     let root_name = if project.name.trim().is_empty() {
         "game"
     } else {
@@ -236,7 +246,7 @@ pub fn build_sourcemap(project: &Project, tree: &Tree, remaps: &[PackageRemap]) 
         };
         // luau-lsp opens the `filePaths` string verbatim, so it has to be the
         // real path on disk — undo the package collapse the tree key carries.
-        let disk_path = fs_rel_with(remaps, key);
+        let disk_path = fs_rel_with(remaps, &map_through_aliases(key, aliases.iter().map(|(k, d)| (k.as_str(), d.as_str()))));
         // A mount reclasses into the script only when it has no explicit
         // `$className` — a service or a declared Folder keeps its identity.
         let mount_fixed_class = mount_has_explicit_class(project, segments);
@@ -800,6 +810,24 @@ mod tests {
             vec!["Packages/Roact.lua".to_owned()],
             "a non-package key must be emitted verbatim"
         );
+    }
+
+    #[test]
+    fn build_sourcemap_file_paths_use_the_escaped_disk_names() {
+        let project: Project = serde_json::from_str(
+            r#"{"name":"T","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#,
+        )
+        .expect("parse project");
+        let mut tree = Tree::new();
+        tree.insert("src/CON.luau".to_owned(), entry(ScriptKind::ModuleScript));
+        tree.insert("src/Plain.luau".to_owned(), entry(ScriptKind::ModuleScript));
+        let aliases: std::collections::BTreeMap<String, String> =
+            [("src/CON.luau".to_owned(), "src/_CON.luau".to_owned())].into_iter().collect();
+
+        let map = build_sourcemap_aliased(&project, &tree, &[], &aliases);
+        let rs = child(&map, "ReplicatedStorage").expect("mount");
+        assert_eq!(file_paths(child(rs, "CON").expect("CON keeps its Studio name")), vec!["src/_CON.luau".to_owned()]);
+        assert_eq!(file_paths(child(rs, "Plain").expect("Plain")), vec!["src/Plain.luau".to_owned()]);
     }
 
     #[test]

@@ -350,11 +350,14 @@ async fn main() -> Result<()> {
         info!("--no-sourcemap: sourcemap.json will not be generated or maintained");
         None
     } else {
-        match sourcemap::write_sourcemap(
+        match sourcemap::write_value(
             &state_inner.root,
-            &state_inner.project,
-            &state_inner.tree_fs,
-            &state_inner.package_remaps,
+            &sourcemap::build_sourcemap_aliased(
+                &state_inner.project,
+                &state_inner.tree_fs,
+                &state_inner.package_remaps,
+                &state_inner.name_aliases,
+            ),
         ) {
             Ok(sourcemap::WriteOutcome::Wrote) => bootstrap_wrote = true,
             Ok(sourcemap::WriteOutcome::SkippedForeign) => {
@@ -770,7 +773,8 @@ async fn write_sourcemap_if_changed(state: &SharedState) {
         return;
     }
     let root = guard.root.clone();
-    let value = sourcemap::build_sourcemap(&guard.project, &guard.tree_fs, &guard.package_remaps);
+    let value =
+        sourcemap::build_sourcemap_aliased(&guard.project, &guard.tree_fs, &guard.package_remaps, &guard.name_aliases);
     drop(guard);
     match sourcemap::write_value(&root, &value) {
         Ok(sourcemap::WriteOutcome::Wrote) => *last_sig = Some(sig),
@@ -1433,7 +1437,7 @@ fn find_dir_rename_source(
             continue;
         }
         // A rename removes the old directory; a copy leaves it on disk.
-        if guard.root.join(&cand).exists() {
+        if guard.root.join(guard.fs_rel_for(&cand)).exists() {
             continue;
         }
         let prefix = format!("{cand}/");
@@ -2900,6 +2904,9 @@ async fn base_persister(state: SharedState) {
     loop {
         tokio::time::sleep(BASE_PERSIST_INTERVAL).await;
         flush_base(&state).await;
+        if state.read().await.has_stale_aliases() {
+            state.write().await.prune_aliases();
+        }
     }
 }
 
@@ -3628,7 +3635,10 @@ async fn handle_studio_renamed(
     }
 
     let mut guard = state.write().await;
-    guard.claim_disk_name(&new_path, Some(&old_path));
+    let case = RenameCase::classify(&old_path, &new_path);
+    let old_dir = format!("{}/", old_path.rsplit_once('/').map_or("", |(d, _)| d));
+    let replacing = if matches!(case, RenameCase::DirToDir) { &old_dir } else { &old_path };
+    guard.claim_disk_name(&new_path, Some(replacing));
     // A10: map package keys back to their real on-disk files for the rename I/O;
     // the tree re-keying below still uses the collapsed (instance-shaped) paths.
     let old_abs = match resolve_inside(&guard.root, &guard.fs_rel_for(&old_path)) {
@@ -3667,7 +3677,6 @@ async fn handle_studio_renamed(
             return Ok(());
         }
     };
-    let case = RenameCase::classify(&old_path, &new_path);
     let new_meta = guard.meta_for(&new_path);
 
     // M10: a folder move in Studio arrives as one container `DirToDir` frame
@@ -3749,6 +3758,7 @@ async fn handle_studio_renamed(
                 .map(|(d, _)| d)
                 .unwrap_or_default()
         );
+        guard.move_dir_aliases(&old_path, &new_path);
         rekey_tree(&mut guard.tree_fs, &old_dir_prefix, &new_dir_prefix);
         rekey_tree(&mut guard.tree_base, &old_dir_prefix, &new_dir_prefix);
         rekey_tree(&mut guard.tree_studio, &old_dir_prefix, &new_dir_prefix);

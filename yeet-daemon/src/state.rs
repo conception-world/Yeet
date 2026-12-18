@@ -345,6 +345,7 @@ impl ProjectState {
         let has_base = persisted.is_some();
         state.tree_base = persisted.unwrap_or_default();
         state.rescan_fs()?;
+        state.prune_aliases();
         if !has_base {
             // First run: trust whatever's on disk as the canonical base.
             state.tree_base.clone_from(&state.tree_fs);
@@ -852,12 +853,58 @@ impl ProjectState {
     pub fn relative(&self, abs: &Path) -> Option<String> {
         let rel = self.canonicalize_mount_case(self.rel_raw(abs)?);
         let rel = self.collapse_package_path(rel);
-        Some(
-            self.name_aliases
-                .iter()
-                .find(|(_, disk)| **disk == rel)
-                .map_or(rel, |(key, _)| key.clone()),
-        )
+        Some(map_through_aliases(&rel, self.name_aliases.iter().map(|(k, d)| (d.as_str(), k.as_str()))))
+    }
+
+    pub fn move_dir_aliases(&mut self, old_init: &str, new_init: &str) {
+        let parent = |p: &str| format!("{}/", p.rsplit_once('/').map_or("", |(d, _)| d));
+        let disk = |k: &str| self.name_aliases.get(k).map_or(k, String::as_str).to_owned();
+        let (old_dir, new_dir) = (parent(old_init), parent(new_init));
+        let (old_disk_dir, new_disk_dir) = (parent(&disk(old_init)), parent(&disk(new_init)));
+        let moved: Vec<(String, String, String)> = self
+            .tree_fs
+            .keys()
+            .filter_map(|k| {
+                let rest = k.strip_prefix(&old_dir)?;
+                let disk_rest = disk(k).strip_prefix(&old_disk_dir)?.to_owned();
+                Some((k.clone(), format!("{new_dir}{rest}"), format!("{new_disk_dir}{disk_rest}")))
+            })
+            .collect();
+        for (old_key, new_key, new_disk) in moved {
+            self.name_aliases.remove(&old_key);
+            if new_key == new_disk {
+                self.name_aliases.remove(&new_key);
+            } else {
+                self.name_aliases.insert(new_key, new_disk);
+            }
+        }
+        if let Err(e) = save_name_aliases(&self.root, &self.name_aliases) {
+            tracing::warn!(error = ?e, "could not persist name aliases");
+        }
+    }
+
+    fn alias_is_live(&self, key: &str) -> bool {
+        self.tree_fs.contains_key(key)
+            || self.tree_base.contains_key(key)
+            || self.pending_applies.contains_key(key)
+            || self.fs_removed_pending.contains_key(key)
+    }
+
+    pub fn has_stale_aliases(&self) -> bool {
+        self.name_aliases.keys().any(|k| !self.alias_is_live(k))
+    }
+
+    pub fn prune_aliases(&mut self) {
+        if !self.has_stale_aliases() {
+            return;
+        }
+        let stale: Vec<String> = self.name_aliases.keys().filter(|k| !self.alias_is_live(k)).cloned().collect();
+        for key in stale {
+            self.name_aliases.remove(&key);
+        }
+        if let Err(e) = save_name_aliases(&self.root, &self.name_aliases) {
+            tracing::warn!(error = ?e, "could not persist name aliases");
+        }
     }
 
     pub fn claim_disk_name(&mut self, key: &str, replacing: Option<&str>) {
@@ -865,14 +912,47 @@ impl ProjectState {
         if classify(file).is_none() || self.name_aliases.contains_key(key) || self.tree_fs.contains_key(key) {
             return;
         }
-        let portable: Vec<String> = key.split('/').map(portable_segment).collect();
-        let portable = portable.join("/");
-        let taken: HashSet<String> = self
+        let others: Vec<(&str, &str)> = self
             .tree_fs
             .keys()
-            .filter(|k| k.as_str() != key && Some(k.as_str()) != replacing)
-            .map(|k| self.name_aliases.get(k).unwrap_or(k).to_lowercase())
+            .filter(|k| match replacing {
+                Some(dir) if dir.ends_with('/') => !k.starts_with(dir),
+                Some(old) => k.as_str() != old,
+                None => true,
+            })
+            .filter(|k| k.as_str() != key)
+            .map(|k| (k.as_str(), self.name_aliases.get(k).map_or(k.as_str(), String::as_str)))
             .collect();
+        let segments: Vec<&str> = key.split('/').collect();
+        let mut disk_dirs: Vec<String> = Vec::new();
+        for depth in 1..segments.len() {
+            let key_dir = segments[..depth].join("/");
+            let parent = disk_dirs.last().map_or(String::new(), |p| format!("{p}/"));
+            let reused = others.iter().find_map(|(k, d)| {
+                let rest = k.strip_prefix(&key_dir)?.strip_prefix('/')?;
+                let disk_depth = d.split('/').count() - rest.split('/').count();
+                (disk_depth == depth).then(|| d.split('/').take(depth).collect::<Vec<_>>().join("/"))
+            });
+            let dir = reused.unwrap_or_else(|| {
+                let taken: HashSet<String> = others
+                    .iter()
+                    .filter(|(_, d)| d.split('/').count() > depth)
+                    .map(|(_, d)| d.split('/').take(depth).collect::<Vec<_>>().join("/").to_lowercase())
+                    .collect();
+                let portable = format!("{parent}{}", portable_segment(segments[depth - 1]));
+                if !taken.contains(&portable.to_lowercase()) {
+                    return portable;
+                }
+                (1..)
+                    .map(|i| format!("{portable}_{i}"))
+                    .find(|c| !taken.contains(&c.to_lowercase()))
+                    .unwrap_or(portable)
+            });
+            disk_dirs.push(dir);
+        }
+        let prefix = disk_dirs.last().map_or(String::new(), |p| format!("{p}/"));
+        let portable = format!("{prefix}{}", portable_segment(file));
+        let taken: HashSet<String> = others.iter().map(|(_, d)| d.to_lowercase()).collect();
         let mut candidate = portable.clone();
         if taken.contains(&candidate.to_lowercase()) {
             let (dir, file) = portable.rsplit_once('/').unwrap_or(("", portable.as_str()));
@@ -968,7 +1048,10 @@ impl ProjectState {
     /// (A10 `wally-1`). Identity for non-package keys, so every existing write
     /// path is byte-for-byte unchanged.
     pub fn fs_rel_for(&self, key: &str) -> String {
-        fs_rel_with(&self.package_remaps, self.name_aliases.get(key).map_or(key, String::as_str))
+        fs_rel_with(
+            &self.package_remaps,
+            &map_through_aliases(key, self.name_aliases.iter().map(|(k, d)| (k.as_str(), d.as_str()))),
+        )
     }
 
     pub fn is_under_mapping(&self, rel: &str) -> bool {
@@ -1250,6 +1333,26 @@ fn portable_segment(segment: &str) -> String {
 
 const NAME_ALIASES_FILE: &str = ".yeet/name-aliases.json";
 
+pub fn map_through_aliases<'a>(path: &str, pairs: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let segs: Vec<&str> = path.split('/').collect();
+    let mut best: Option<(usize, &str)> = None;
+    for (from, to) in pairs {
+        let from_segs: Vec<&str> = from.split('/').collect();
+        if from_segs.len() != to.split('/').count() {
+            continue;
+        }
+        let depth = from_segs.iter().zip(&segs).take_while(|(a, b)| a == b).count();
+        let usable = if depth == from_segs.len() { depth == segs.len() } else { depth > 0 };
+        if usable && best.is_none_or(|(d, _)| depth > d) {
+            best = Some((depth, to));
+        }
+    }
+    match best {
+        Some((depth, to)) => to.split('/').take(depth).chain(segs[depth..].iter().copied()).collect::<Vec<_>>().join("/"),
+        None => path.to_owned(),
+    }
+}
+
 fn load_name_aliases(root: &Path) -> BTreeMap<String, String> {
     std::fs::read(root.join(NAME_ALIASES_FILE))
         .ok()
@@ -1384,6 +1487,53 @@ mod tests {
         state.name_aliases.clear();
         state.claim_disk_name("src/data.luau", Some("src/Data.luau"));
         assert!(state.name_aliases.is_empty(), "a case-only rename must keep the plain name");
+    }
+
+    #[test]
+    fn studio_folders_get_one_portable_disk_dir_each_and_their_aliases_follow_renames_and_deletes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"T","tree":{"ReplicatedStorage":{"$path":"src"}}}"#,
+        )
+        .expect("write project");
+        std::fs::create_dir_all(root.join("src/Data")).expect("mkdir src/Data");
+        std::fs::write(root.join("src/Data/A.luau"), "return 1\n").expect("write A");
+        let project = Project::load(&root.join("default.project.json")).expect("load project");
+        let mut state = ProjectState::bootstrap(root, project, false, false).expect("bootstrap");
+        let track = |state: &mut ProjectState, key: &str| {
+            state.tree_fs.insert(key.to_owned(), state.tree_fs["src/Data/A.luau"].clone());
+        };
+        let claim = |state: &mut ProjectState, key: &str, replacing: Option<&str>| {
+            state.claim_disk_name(key, replacing);
+            state.fs_rel_for(key)
+        };
+
+        assert_eq!(claim(&mut state, "src/data/B.luau", None), "src/data_1/B.luau");
+        track(&mut state, "src/data/B.luau");
+        assert_eq!(claim(&mut state, "src/data/C.luau", None), "src/data_1/C.luau");
+        assert_eq!(claim(&mut state, "src/Data/D.luau", None), "src/Data/D.luau");
+        assert_eq!(claim(&mut state, "src/data/init.luau", Some("src/Data/")), "src/data_1/init.luau");
+        assert_eq!(claim(&mut state, "src/DATA/init.luau", Some("src/Data/")), "src/DATA/init.luau");
+
+        assert_eq!(claim(&mut state, "src/CON/A.luau", None), "src/_CON/A.luau");
+        track(&mut state, "src/CON/A.luau");
+        assert_eq!(claim(&mut state, "src/CON/B.luau", None), "src/_CON/B.luau");
+
+        state.tree_fs.insert("src/Kit/init.luau".to_owned(), state.tree_fs["src/Data/A.luau"].clone());
+        track(&mut state, "src/Kit/Child.luau");
+        assert_eq!(claim(&mut state, "src/AUX/init.luau", Some("src/Kit/")), "src/_AUX/init.luau");
+        state.move_dir_aliases("src/Kit/init.luau", "src/AUX/init.luau");
+        assert_eq!(state.fs_rel_for("src/AUX/Child.luau"), "src/_AUX/Child.luau");
+        assert_eq!(state.relative(&root.join("src/_AUX/Child.luau")).as_deref(), Some("src/AUX/Child.luau"));
+
+        state.tree_fs.remove("src/CON/A.luau");
+        state.prune_aliases();
+        assert!(!state.name_aliases.contains_key("src/CON/A.luau"), "a gone key keeps no alias");
+        assert!(!load_name_aliases(root).contains_key("src/CON/A.luau"), "pruning is persisted");
+        assert_eq!(state.relative(&root.join("src/_CON/A.luau")).as_deref(), Some("src/_CON/A.luau"));
+        assert!(state.name_aliases.contains_key("src/data/B.luau"), "a live key keeps its alias");
     }
 
     #[test]
