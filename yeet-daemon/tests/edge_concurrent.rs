@@ -238,7 +238,6 @@ async fn rewriting_every_file_with_identical_bytes_sends_nothing_to_the_plugin()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: Studio-originated writes are not broadcast to other plugins"]
 async fn two_plugins_on_one_daemon_both_converge_to_disk() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "a0"), ("src/B.luau", "b0")])?;
     let daemon = ws.start()?;

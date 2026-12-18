@@ -1770,7 +1770,23 @@ async fn write_to_fs(
         // base immediately (there is nothing to ACK on the Studio side).
         guard.tree_base.insert(path.to_owned(), entry);
         guard.meta.entry(path.to_owned()).or_insert(meta);
+        guard.pending_applies.remove(path);
         persist_base(&guard)?;
+        let echo = if sha_before.is_some() {
+            ServerMsg::FileChanged {
+                path: path.to_owned(),
+                content: content.clone(),
+                sha256: sha.clone(),
+            }
+        } else {
+            ServerMsg::FileCreated {
+                path: path.to_owned(),
+                kind,
+                content: content.clone(),
+                sha256: sha.clone(),
+            }
+        };
+        publish_to_other_plugins(&mut guard, echo);
     }
     // A create (new path) or delete reshapes the tree; a plain content
     // overwrite does not. We mark unconditionally and let the writer's
@@ -1880,7 +1896,9 @@ async fn delete_from_fs(
         // Pure FS delete: Studio has already dropped the instance, so base can
         // drop the path now.
         guard.tree_base.remove(path);
+        guard.pending_applies.remove(path);
         persist_base(&guard)?;
+        publish_to_other_plugins(&mut guard, ServerMsg::FileDeleted { path: path.to_owned() });
     }
     // A delete removes a path from the tree — a structural change the sourcemap
     // must reflect. Covers the silent Studio→disk delete path, which broadcasts
@@ -6514,6 +6532,11 @@ async fn broadcast_server_msg(
     }
     guard.publish(None, arc.clone());
     let _ = bcast_tx.send(arc);
+}
+
+fn publish_to_other_plugins(guard: &mut ProjectState, msg: ServerMsg) {
+    let origin = PLUGIN_SESSION.try_with(Clone::clone).ok();
+    guard.publish(origin, Arc::new(msg));
 }
 
 fn parse_client_msg(frame: &Message) -> Result<ClientMsg> {
