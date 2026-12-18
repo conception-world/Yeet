@@ -130,11 +130,18 @@ pub struct Daemon {
 }
 
 pub fn start_at(root: &Path, home: &Path, extra: &[&str], timeout: Duration) -> Result<Daemon> {
+    start_env(root, home, extra, &[], timeout)
+}
+
+pub fn start_env(root: &Path, home: &Path, extra: &[&str], env: &[(&str, &str)], timeout: Duration) -> Result<Daemon> {
     let exe = env!("CARGO_BIN_EXE_yeet-daemon");
     let mut cmd = Command::new(exe);
     cmd.arg(root.as_os_str()).arg("--bind").arg("127.0.0.1:0");
     for e in extra {
         cmd.arg(e);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
     }
     cmd.env("USERPROFILE", home)
         .env("HOME", home)
@@ -215,6 +222,10 @@ impl Daemon {
             Some(c) => matches!(c.try_wait(), Ok(Some(_))),
             None => true,
         }
+    }
+
+    pub fn all_logs(&self) -> Vec<String> {
+        self.logs.lock().expect("logs").clone()
     }
 
     pub fn log_lines(&self, needle: &str) -> Vec<String> {

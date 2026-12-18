@@ -89,6 +89,8 @@ pub struct Entry {
     pub daemon_version: String,
     /// Unix seconds. Tie-breaker when two entries somehow share a root.
     pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
 }
 
 /// On-disk shape. A struct rather than a bare array so the version rides along.
@@ -361,6 +363,7 @@ pub fn entry_for(
         project_name: project_name.to_owned(),
         daemon_version: daemon_version.to_owned(),
         started_at: now_secs(),
+        editor: None,
     }
 }
 
@@ -377,6 +380,7 @@ mod tests {
             project_name: "P".to_owned(),
             daemon_version: "0.5.0".to_owned(),
             started_at: 1_700_000_000,
+            editor: None,
         }
     }
 

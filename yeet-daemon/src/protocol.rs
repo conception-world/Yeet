@@ -533,6 +533,7 @@ pub enum ServerMsg {
     AuthRejected {
         reason: String,
     },
+    AuthOk {},
     ProjectOpened {
         project: Project,
         initial_files: Vec<FileSnapshot>,

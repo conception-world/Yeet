@@ -17,6 +17,8 @@ const SESSION_FILE: &str = ".yeet/session.json";
 
 const MAX_PENDING_DELTAS: usize = 1000;
 
+pub static SCANNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[derive(Debug)]
 pub struct Delta {
     pub seq: u64,
@@ -597,6 +599,7 @@ impl ProjectState {
                 if !entry.file_type().is_file() {
                     continue;
                 }
+                SCANNED.fetch_add(1, Ordering::Relaxed);
                 let path = entry.path();
                 let ingested = if is_meta_file(path) {
                     // Capture the starting state so the first watcher tick

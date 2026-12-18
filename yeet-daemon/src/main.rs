@@ -190,6 +190,7 @@ const FS_RENAME_PAIR_TTL: Duration = Duration::from_millis(250);
 /// short enough that the LSP sees a fresh map within a fraction of a second.
 const SOURCEMAP_DEBOUNCE: Duration = Duration::from_millis(300);
 const BASE_PERSIST_INTERVAL: Duration = Duration::from_millis(250);
+const STARTUP_PROGRESS_EVERY: Duration = Duration::from_secs(1);
 const SHUTDOWN_QUIET: Duration = Duration::from_millis(200);
 const SHUTDOWN_DRAIN: Duration = Duration::from_millis(1500);
 
@@ -225,6 +226,7 @@ struct CliArgs {
     /// (`sourcemap::is_foreign`) already protects a map Yeet did not write, so
     /// this flag is for users who want the feature off outright.
     no_sourcemap: bool,
+    editor: Option<String>,
 }
 
 #[tokio::main]
@@ -242,6 +244,19 @@ async fn main() -> Result<()> {
     );
     let args = parse_args()?;
     let _root_lock = lock_project_root(&args.project_root)?;
+    let scanning = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let progress = {
+        let scanning = scanning.clone();
+        std::thread::spawn(move || {
+            while scanning.load(std::sync::atomic::Ordering::Acquire) {
+                println!(
+                    "yeet-progress: scanned {} files",
+                    yeet_daemon::state::SCANNED.load(std::sync::atomic::Ordering::Relaxed)
+                );
+                std::thread::park_timeout(STARTUP_PROGRESS_EVERY);
+            }
+        })
+    };
     info!(
         root = %args.project_root.display(),
         debug_echo = args.debug_echo,
@@ -450,6 +465,9 @@ async fn main() -> Result<()> {
     // extension already scrapes from stdout. With the port no longer a
     // constant, this is how the extension learns where its own daemon landed —
     // no probing, no new channel. Printed after the bind so the number is real.
+    scanning.store(false, std::sync::atomic::Ordering::Release);
+    progress.thread().unpark();
+    let _ = progress.join();
     if let Some(addr) = local_addr {
         println!("yeet-port: {}", addr.port());
     }
@@ -462,13 +480,9 @@ async fn main() -> Result<()> {
     // docs): the plugin finds daemons by scanning ports and never reads this
     // file, so a home directory we cannot locate or write must not stop the
     // daemon from serving.
-    let registry_entry = local_addr.map(|addr| {
-        registry::entry_for(
-            &args.project_root,
-            &project_name,
-            addr.port(),
-            env!("CARGO_PKG_VERSION"),
-        )
+    let registry_entry = local_addr.map(|addr| registry::Entry {
+        editor: args.editor.clone(),
+        ..registry::entry_for(&args.project_root, &project_name, addr.port(), env!("CARGO_PKG_VERSION"))
     });
     let registration = registry_entry.clone().map(|entry| {
         tokio::task::spawn_blocking(move || match registry::register(&entry) {
@@ -639,6 +653,7 @@ fn parse_args() -> Result<CliArgs> {
     let mut dry_run = false;
     let mut allow_remote = false;
     let mut no_sourcemap = false;
+    let mut editor: Option<String> = None;
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--debug-echo" {
@@ -658,6 +673,10 @@ fn parse_args() -> Result<CliArgs> {
             );
         } else if let Some(rest) = arg.strip_prefix("--bind=") {
             bind = Some(rest.to_owned());
+        } else if arg == "--editor" {
+            editor = Some(iter.next().context("--editor requires a name (e.g. fluw, vscode)")?);
+        } else if let Some(rest) = arg.strip_prefix("--editor=") {
+            editor = Some(rest.to_owned());
         } else if arg.starts_with("--") {
             bail!("unknown flag: {arg}");
         } else if positional.is_none() {
@@ -690,6 +709,10 @@ fn parse_args() -> Result<CliArgs> {
         reset_base_tree,
         dry_run,
         no_sourcemap,
+        editor: editor
+            .or_else(|| std::env::var("YEET_EDITOR").ok())
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty()),
     })
 }
 
@@ -5021,7 +5044,10 @@ async fn handle_connection(
     let _ = request_bootstrap_preview;
 
     match role_label {
-        "extension" => run_extension_session(state, bcast_tx, peer, writer, reader).await,
+        "extension" => {
+            write_frame(&mut writer, &ServerMsg::AuthOk {}).await?;
+            run_extension_session(state, bcast_tx, peer, writer, reader).await
+        }
         "plugin" => {
             // Marks this daemon as in use for the duration of the session, so a
             // discovery probe from another Studio reports `plugin_connected`.
@@ -6815,6 +6841,7 @@ fn server_msg_kind(msg: &ServerMsg) -> &'static str {
         ServerMsg::AuthChallenge { .. } => "auth_challenge",
         ServerMsg::AuthGranted { .. } => "auth_granted",
         ServerMsg::AuthRejected { .. } => "auth_rejected",
+        ServerMsg::AuthOk {} => "auth_ok",
         ServerMsg::DaemonInfo { .. } => "daemon_info",
     }
 }
