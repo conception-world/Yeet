@@ -980,17 +980,17 @@ async fn handle_fs_event(
                         (!same_stem, p.since)
                     })
                     .map(|p| p.path.clone())
+                    .or_else(|| vanished_twin(&guard, &rel, &sha))
             } else {
                 None
             };
             if let Some(old_path) = rename_pick {
-                let pending = guard
-                    .fs_removed_pending
-                    .remove(&old_path)
-                    .expect("rename_pick was just read from fs_removed_pending");
+                if guard.fs_removed_pending.remove(&old_path).is_none() {
+                    guard.tree_fs.remove(&old_path);
+                    guard.meta.remove(&old_path);
+                }
+                guard.mark_sourcemap_dirty();
                 let new_path = rel.clone();
-                let kind_resolved = pending.entry.kind; // preserve the original kind, matches `kind` here too
-                let _ = kind_resolved;
                 let new_entry = TreeEntry {
                     kind,
                     content: content.clone(),
@@ -1166,6 +1166,18 @@ async fn handle_fs_event(
 
     // From here on we're holding nothing; re-acquire to run the merge step.
     reconcile_path(state, &path, bcast_tx).await
+}
+
+fn vanished_twin(guard: &ProjectState, rel: &str, sha: &str) -> Option<String> {
+    let stem = |p: &str| Path::new(p).file_stem().map(std::ffi::OsStr::to_os_string);
+    let new_stem = stem(rel);
+    guard
+        .tree_fs
+        .iter()
+        .filter(|(key, entry)| key.as_str() != rel && entry.sha256 == sha && !entry.content.is_empty())
+        .filter(|(key, _)| !file_exists_with_exact_case(&guard.root.join(guard.fs_rel_for(key))))
+        .min_by_key(|(key, _)| (stem(key) != new_stem, (*key).clone()))
+        .map(|(key, _)| key.clone())
 }
 
 fn file_exists_with_exact_case(abs: &Path) -> bool {
@@ -7762,6 +7774,49 @@ mod fs_removed_pending_tests {
     /// spawned by a `Removed` event (see `handle_fs_event`) has run.
     async fn wait_out_pairing_window() {
         tokio::time::sleep(FS_RENAME_PAIR_TTL + Duration::from_millis(400)).await;
+    }
+
+    #[tokio::test]
+    async fn new_half_of_a_move_seen_before_the_old_half_is_still_a_rename() {
+        let env = make_env(&[("src/A/X.luau", "return 'x'")]).await;
+        let mut rx = env.bcast_tx.subscribe();
+        let root = root_of(&env);
+        std::fs::create_dir_all(root.join("src/B")).expect("mkdir B");
+        std::fs::rename(root.join("src/A/X.luau"), root.join("src/B/X.luau")).expect("mv");
+        handle_fs_event(&env.state, FileEvent::Touched(root.join("src/B/X.luau")), &env.bcast_tx)
+            .await
+            .expect("touched");
+        handle_fs_event(&env.state, FileEvent::Removed(root.join("src/A/X.luau")), &env.bcast_tx)
+            .await
+            .expect("removed");
+        wait_out_pairing_window().await;
+        let msgs = drain(&mut rx).await;
+        assert!(
+            msgs.iter().any(|m| matches!(m, ServerMsg::FileRenamed { old_path, new_path, .. }
+                if old_path == "src/A/X.luau" && new_path == "src/B/X.luau")),
+            "expected a FileRenamed; got {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, ServerMsg::FileDeleted { .. } | ServerMsg::FileCreated { .. })),
+            "a move must not reach Studio as delete+create; got {msgs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_with_the_same_content_is_a_create_not_a_rename() {
+        let env = make_env(&[("src/X.luau", "return 'x'")]).await;
+        let mut rx = env.bcast_tx.subscribe();
+        let root = root_of(&env);
+        std::fs::copy(root.join("src/X.luau"), root.join("src/Y.luau")).expect("cp");
+        handle_fs_event(&env.state, FileEvent::Touched(root.join("src/Y.luau")), &env.bcast_tx)
+            .await
+            .expect("touched");
+        let msgs = drain(&mut rx).await;
+        assert!(
+            msgs.iter().any(|m| matches!(m, ServerMsg::FileCreated { path, .. } if path == "src/Y.luau")),
+            "expected FileCreated for the copy; got {msgs:?}"
+        );
+        assert!(env.state.read().await.tree_fs.contains_key("src/X.luau"));
     }
 
     // ─── A1 core: two same-content deletes must NOT clobber each other ───

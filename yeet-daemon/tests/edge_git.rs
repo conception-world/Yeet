@@ -233,7 +233,6 @@ async fn delete_and_recreate_same_content_after_150ms_produces_no_visible_change
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: rename halves emitted unordered, most renames become delete+create"]
 async fn rename_storm_of_200_files_converges() -> Result<()> {
     let _serial = common::edge::serial();
     let ws = project(200)?;

@@ -99,11 +99,13 @@ fn debounce_loop(
         }
 
         let now = Instant::now();
-        let ready: Vec<(PathBuf, PendingKind)> = pending
+        let mut ready: Vec<(PathBuf, PendingKind)> = pending
             .iter()
             .filter(|(_, (_, ts))| now.duration_since(*ts) >= DEBOUNCE)
             .map(|(p, (k, _))| (p.clone(), *k))
             .collect();
+        // AVISO: Touched must go out before Removed; the daemon pairs a rename from its new half, and a late new half turns renames into delete+create.
+        ready.sort_by_key(|(_, kind)| matches!(kind, PendingKind::Removed));
 
         for (path, kind) in ready {
             pending.remove(&path);

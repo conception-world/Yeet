@@ -79,7 +79,6 @@ async fn renaming_a_folder_twice_in_quick_succession_converges() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: rename pairing depends on watcher event order"]
 async fn moving_files_between_directories_on_disk_always_arrives_as_renames() -> Result<()> {
     let files: Vec<(String, String)> = (0..10).map(|i| (format!("src/A/X{i}.luau"), format!("return 'x{i}'"))).collect();
     let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
