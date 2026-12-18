@@ -190,3 +190,16 @@ async fn a_file_studio_once_held_and_then_lost_is_still_reported_as_changed_in_s
     assert_eq!(preview.get("src/A.luau"), Some(&row("studio", None)), "{preview:?}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_log_counts_the_plugin_that_receives_the_frame() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 1\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    ws.write("src/A.luau", b"return 2\n");
+    plugin.wait_path("file_changed", "src/A.luau", Duration::from_secs(3)).await?;
+    let lines = daemon.log_lines("push_to_studio: broadcasting");
+    assert!(!lines.is_empty());
+    assert!(lines.iter().all(|l| l.contains("plugins_attached=1")), "{lines:?}");
+    Ok(())
+}

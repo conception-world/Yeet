@@ -2569,7 +2569,7 @@ async fn push_to_studio(
     guard
         .pending_applies
         .insert(path.to_owned(), PendingApply::new(Some(entry), !existed));
-    let receivers = bcast_tx.receiver_count();
+    let plugins_attached = guard.plugin_sessions.values().filter(|c| c.attached).count();
     let project_root = guard.root.clone();
     let session_id = guard.session_id.clone();
     drop(guard);
@@ -2608,7 +2608,7 @@ async fn push_to_studio(
     info!(
         path = %path,
         kind = kind_label,
-        receivers = receivers,
+        plugins_attached,
         "push_to_studio: broadcasting"
     );
     broadcast_server_msg(state, bcast_tx, msg).await;
