@@ -202,6 +202,28 @@ do
 end
 
 do
+	local applier, _, _, naks = newApplier()
+	local k = create(applier, "src/K.luau", "k0")
+	create(applier, "src/L.luau", "l0")
+	k.Source = "k offline"
+	applier:recordSelfEdit("src/K.luau", Sha256.hex("k offline"), false)
+	applier:dispatch({ type = "resumed", session_id = "s", replayed = 1 })
+	change(applier, "src/L.luau", "l1")
+	change(applier, "src/K.luau", "k from disk")
+	check("an offline edit counts as synced once the resume replay is done", k.Source == "k from disk" and #naks == 0)
+end
+
+do
+	local applier, _, _, naks = newApplier()
+	local m = create(applier, "src/M.luau", "m0")
+	m.Source = "m offline"
+	applier:recordSelfEdit("src/M.luau", Sha256.hex("m offline"), false)
+	applier:dispatch({ type = "resumed", session_id = "s", replayed = 1 })
+	change(applier, "src/M.luau", "m0")
+	check("a push replayed on resume does not overwrite an offline edit", m.Source == "m offline" and #naks == 1)
+end
+
+do
 	local applier, _, _, _, diverged = newApplier()
 	local h = create(applier, "src/H.luau", "h0")
 	h.Source = "h collaborator"

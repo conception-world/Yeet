@@ -283,6 +283,8 @@ type self = {
 	onApplied: ApplyConfirmHook?,
 	onApplyFailed: ApplyFailedHook?,
 	syncedSha: { [string]: string },
+	unconfirmedSha: { [string]: string },
+	replaysLeft: number?,
 }
 
 export type Applier = typeof(setmetatable({} :: self, Applier))
@@ -327,6 +329,8 @@ function Applier.new(log: Log): Applier
 		onApplied = nil :: ApplyConfirmHook?,
 		onApplyFailed = nil :: ApplyFailedHook?,
 		syncedSha = {} :: { [string]: string },
+		unconfirmedSha = {} :: { [string]: string },
+		replaysLeft = nil :: number?,
 	}, Applier)
 end
 
@@ -644,6 +648,8 @@ local function resetPerSessionState(self: Applier)
 	self.fixedClass = {}
 	self.appliedAttributes = {}
 	self.syncedSha = {}
+	self.unconfirmedSha = {}
+	self.replaysLeft = nil
 end
 
 local HASH_SLICE_SEC = 0.008
@@ -1454,7 +1460,18 @@ function Applier.recordSelfEdit(self: Applier, path: string, hash: string, deliv
 	seatEcho(self, path, hash, size)
 	if delivered == false then
 		self.syncedSha[path] = previousSynced
+		self.unconfirmedSha[path] = hash
+	else
+		self.unconfirmedSha[path] = nil
 	end
+end
+
+local function confirmQueuedEdits(self: Applier)
+	self.replaysLeft = nil
+	for path, hash in self.unconfirmedSha do
+		self.syncedSha[path] = hash
+	end
+	table.clear(self.unconfirmedSha)
 end
 
 -- Called by SourceWatcher when the user deletes a tracked script in Studio.
@@ -1477,7 +1494,7 @@ function Applier.hash(_self: Applier, content: string): string
 	return Sha256.hex(content)
 end
 
-function Applier.dispatch(self: Applier, payload: { [string]: any })
+local function route(self: Applier, payload: { [string]: any })
 	local kind = payload["type"]
 	if typeof(kind) ~= "string" then
 		self.log(`dropped msg without 'type': {tostring(kind)}`)
@@ -1496,6 +1513,7 @@ function Applier.dispatch(self: Applier, payload: { [string]: any })
 		else
 			self.log("resumed")
 		end
+		self.replaysLeft = if typeof(replayed) == "number" then replayed else 0
 	elseif kind == "file_created" then
 		applyFileCreated(self, payload)
 	elseif kind == "file_changed" then
@@ -1612,6 +1630,22 @@ function Applier.dispatch(self: Applier, payload: { [string]: any })
 			return
 		end
 		self.log(`unknown msg type: {kind}`)
+	end
+end
+
+function Applier.dispatch(self: Applier, payload: { [string]: any })
+	route(self, payload)
+	local left = self.replaysLeft
+	if left == nil then
+		return
+	end
+	if payload["type"] ~= "resumed" then
+		left -= 1
+	end
+	if left <= 0 then
+		confirmQueuedEdits(self)
+	else
+		self.replaysLeft = left
 	end
 end
 
