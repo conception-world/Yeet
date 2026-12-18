@@ -113,7 +113,7 @@ type ApplierHandle = {
   dispatch: (self: ApplierHandle, payload: Payload) -> (),
   hash: (self: ApplierHandle, content: string) -> string,
   isEcho: (self: ApplierHandle, path: string, hash: string) -> boolean,
-  recordSelfEdit: (self: ApplierHandle, path: string, hash: string) -> (),
+  recordSelfEdit: (self: ApplierHandle, path: string, hash: string, delivered: boolean?) -> (),
   forgetLocalDelete: (self: ApplierHandle, path: string) -> (),
   forgetLocalRename: (
     self: ApplierHandle,
@@ -1397,7 +1397,7 @@ function Widget._onConnectPressed(self: Widget)
         -- isEcho keeps the local mirror consistent if a stale daemon
         -- broadcast arrives mid-pause. Report false so the watcher skips its
         -- "-> file_changed" log (nothing went on the wire).
-        applier:recordSelfEdit(path, hash)
+        applier:recordSelfEdit(path, hash, false)
         return false
       end
       local current = self.connection
@@ -1417,7 +1417,7 @@ function Widget._onConnectPressed(self: Widget)
       if sent then
         -- B10: seat the echo only after a successful (or buffered) send, so a
         -- frame that never left keeps recentlyApplied honest.
-        applier:recordSelfEdit(path, hash)
+        applier:recordSelfEdit(path, hash, self.connected)
       else
         -- B10: the socket looked usable but the frame did not go out. Surface
         -- a distinct warning instead of only the generic "error:" line, which
