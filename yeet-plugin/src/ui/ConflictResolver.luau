@@ -825,7 +825,7 @@ local function ConflictView(props: ViewProps)
 					onClick = props.onLineByLine,
 				}),
 				apply = Roact.createElement(Button, {
-					text = if undecided > 0 then `Choose a side for {undecided} hunk(s)` else "Apply Resolution",
+					text = if undecided > 0 then `Choose a side for {undecided} hunk(s)` else "Apply resolution",
 					variant = "accept",
 					layoutOrder = 3,
 					disabled = undecided > 0,
