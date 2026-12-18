@@ -1440,7 +1440,7 @@ fn find_dir_rename_source(
             start = end + 1;
         }
     }
-    let disk_names: BTreeSet<&str> = disk_sig.iter().map(|(sub, _)| sub.as_str()).collect();
+    let disk_shas: HashMap<&str, &str> = disk_sig.iter().map(|(sub, sha)| (sub.as_str(), sha.as_str())).collect();
     let mut best: Option<(usize, String)> = None;
     for cand in candidates {
         if cand == new_dir_rel {
@@ -1463,8 +1463,16 @@ fn find_dir_rename_source(
         if &sig == disk_sig {
             return Some(cand);
         }
-        let shared = sig.iter().filter(|(sub, _)| disk_names.contains(sub.as_str())).count();
-        if shared * 2 > sig.len() && best.as_ref().is_none_or(|(n, _)| shared > *n) {
+        let shared = sig.iter().filter(|(sub, sha)| disk_shas.get(sub.as_str()) == Some(&sha.as_str())).count();
+        let edited = sig
+            .iter()
+            .filter(|(sub, sha)| disk_shas.get(sub.as_str()).is_some_and(|d| *d != sha.as_str()))
+            .count();
+        if sig.len() >= 2
+            && edited <= 1
+            && shared * 2 > sig.len()
+            && best.as_ref().is_none_or(|(n, _)| shared > *n)
+        {
             best = Some((shared, cand));
         }
     }
@@ -8155,6 +8163,43 @@ mod fs_removed_pending_tests {
             "the edit made right after the rename must reach Studio; got {msgs:?}"
         );
         assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::FileDeleted { .. })), "{msgs:?}");
+    }
+
+    #[tokio::test]
+    async fn branch_switch_between_unrelated_single_module_folders_is_not_a_rename() {
+        let env = make_env(&[("src/Shop/init.luau", "return 'shop'")]).await;
+        let mut rx = env.bcast_tx.subscribe();
+        let root = root_of(&env);
+        std::fs::remove_dir_all(root.join("src/Shop")).expect("rm Shop");
+        std::fs::create_dir_all(root.join("src/Inventory")).expect("mkdir");
+        std::fs::write(root.join("src/Inventory/init.luau"), "return 'inventory'").expect("write");
+        handle_fs_event(&env.state, FileEvent::Touched(root.join("src/Inventory")), &env.bcast_tx)
+            .await
+            .expect("dir touched");
+        let msgs = drain(&mut rx).await;
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::FileRenamed { .. })), "{msgs:?}");
+    }
+
+    #[tokio::test]
+    async fn folders_sharing_names_but_no_content_are_not_a_rename() {
+        let env = make_env(&[
+            ("src/Old/A.luau", "return 'a'"),
+            ("src/Old/B.luau", "return 'b'"),
+            ("src/Old/C.luau", "return 'c'"),
+        ])
+        .await;
+        let mut rx = env.bcast_tx.subscribe();
+        let root = root_of(&env);
+        std::fs::remove_dir_all(root.join("src/Old")).expect("rm Old");
+        std::fs::create_dir_all(root.join("src/New")).expect("mkdir");
+        std::fs::write(root.join("src/New/A.luau"), "return 'a'").expect("write");
+        std::fs::write(root.join("src/New/B.luau"), "return 'other b'").expect("write");
+        std::fs::write(root.join("src/New/C.luau"), "return 'other c'").expect("write");
+        handle_fs_event(&env.state, FileEvent::Touched(root.join("src/New")), &env.bcast_tx)
+            .await
+            .expect("dir touched");
+        let msgs = drain(&mut rx).await;
+        assert!(!msgs.iter().any(|m| matches!(m, ServerMsg::FileRenamed { .. })), "{msgs:?}");
     }
 
     #[tokio::test]
