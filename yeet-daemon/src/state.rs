@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc, watch};
 
 use crate::merge::FileConflict;
 use crate::project::Project;
@@ -14,11 +15,20 @@ use crate::tree::{self, Tree, TreeEntry};
 
 const SESSION_FILE: &str = ".yeet/session.json";
 
-/// Cap on the per-session delta buffer. When pushing past this point we
-/// rotate `session_id`, which forces the next reconnect to fall back to a
-/// full handshake instead of trying to resume from a buffer that's missing
-/// frames. 1000 events is enough for ~hours of typical edits.
 const MAX_PENDING_DELTAS: usize = 1000;
+
+#[derive(Debug)]
+pub struct Delta {
+    pub seq: u64,
+    pub origin: Option<String>,
+    pub msg: Arc<ServerMsg>,
+}
+
+#[derive(Debug)]
+pub struct PluginCursor {
+    pub delivered: Arc<AtomicU64>,
+    pub attached: bool,
+}
 
 /// A `tree_fs` entry that just disappeared from the watcher's point of
 /// view but might be the source half of a rename. Held briefly so a
@@ -156,16 +166,10 @@ pub struct ProjectState {
     /// extension to send `Hello { role = "extension" }` wins. Cleared on
     /// disconnect (or on the next failed send, whichever comes first).
     pub extension_tx: Option<mpsc::UnboundedSender<ServerMsg>>,
-    /// Daemon-assigned identifier for this run's "session". Persisted to
-    /// `.yeet/session.json` so it survives a daemon crash + restart only when
-    /// no buffer overflow occurred. Plugins echo it back in `Hello.session_id`
-    /// to skip the bootstrap path on reconnect.
+    /// Identifier of this daemon run, used to tag audit entries and persisted
+    /// to `.yeet/session.json` as a debugging breadcrumb. Plugin sessions have
+    /// their own ids in `plugin_sessions`.
     pub session_id: String,
-    /// Monotonic counter incremented on every `rotate_session_id`. Surfaced
-    /// in logs and the audit trail so a post-mortem can spot rotation
-    /// pressure (e.g. "session rotated 50 times in an hour" → broadcast
-    /// channel sized too small for the project).
-    pub rotation_count: u64,
     /// Set when `default.project.json` changed on disk but could not be
     /// adopted — it does not parse, or is mid-write by the editor. The old
     /// project stays in force, and pruning is suspended while the flag is up:
@@ -181,12 +185,10 @@ pub struct ProjectState {
     /// rediscovers the same divergences and re-emits the same "would
     /// have done X" audit entries — which is the point.
     pub dry_run: bool,
-    /// Ring buffer of `ServerMsg` events broadcast since the daemon started.
-    /// On plugin reconnect with matching `session_id`, drained into the
-    /// connection in order. Bounded by `MAX_PENDING_DELTAS`; when full, the
-    /// oldest entry is evicted **and** `session_id` is rotated so the plugin
-    /// can't resume into a gap.
-    pub pending_deltas: VecDeque<ServerMsg>,
+    pub outbox: VecDeque<Delta>,
+    pub outbox_seq: u64,
+    pub outbox_tx: watch::Sender<u64>,
+    pub plugin_sessions: HashMap<String, PluginCursor>,
     /// Last known attribute map per script path (E8). Keyed by the
     /// *associated tracked entry*, not the `.meta.json` path — e.g. for
     /// `src/Foo.meta.json` paired with `src/Foo.luau`, the key is
@@ -245,8 +247,8 @@ pub struct ProjectState {
     /// here; the plugin's `FileApplied` (or the timeout fallback in
     /// `sweep_pending_applies`) is what advances them. Cleared on a real
     /// Studio-side event for the path (a genuine `FileChanged`/`FileDeleted`/
-    /// `FileRenamed` supersedes the optimistic push) and on `rotate_session_id`
-    /// (a fresh handshake re-syncs the whole tree, so in-flight pushes are moot).
+    /// `FileRenamed` supersedes the optimistic push) and on a fresh plugin
+    /// handshake while no other plugin is attached (it re-syncs the whole tree).
     pub pending_applies: HashMap<String, PendingApply>,
     /// Honored nested `default.project.json` package mounts (A10 `wally-1`).
     /// Rebuilt from disk on every `rescan_fs`. Empty for projects without Wally
@@ -304,10 +306,12 @@ impl ProjectState {
             debug_echo,
             extension_tx: None,
             session_id: session_id.clone(),
-            rotation_count: 0,
             project_dirty: false,
             dry_run,
-            pending_deltas: VecDeque::new(),
+            outbox: VecDeque::new(),
+            outbox_seq: 0,
+            outbox_tx: watch::Sender::new(0),
+            plugin_sessions: HashMap::new(),
             meta_attributes: HashMap::new(),
             pending_bulk_sync: HashMap::new(),
             mapping_roots_canonical,
@@ -347,72 +351,125 @@ impl ProjectState {
         Ok(state)
     }
 
-    /// Appends `msg` to the delta ring. When at capacity, drops the oldest
-    /// entry and rotates `session_id` so plugins reconnecting with the old
-    /// id are forced into a full bootstrap instead of resuming with a gap.
-    pub fn record_delta(&mut self, msg: ServerMsg) {
-        if self.pending_deltas.len() >= MAX_PENDING_DELTAS {
-            self.pending_deltas.pop_front();
-            self.rotate_session_id("pending_deltas overflow");
-        }
-        self.pending_deltas.push_back(msg);
+    pub fn publish(&mut self, origin: Option<String>, msg: Arc<ServerMsg>) {
+        self.outbox_seq += 1;
+        self.outbox.push_back(Delta {
+            seq: self.outbox_seq,
+            origin,
+            msg,
+        });
+        self.trim_outbox();
+        self.outbox_tx.send_replace(self.outbox_seq);
     }
 
-    /// Drains the entire delta queue to the caller. Used on a successful
-    /// resume so the plugin sees every event the daemon emitted while it
-    /// was disconnected.
-    pub fn drain_deltas(&mut self) -> Vec<ServerMsg> {
-        self.pending_deltas.drain(..).collect()
+    fn trim_outbox(&mut self) {
+        loop {
+            let floor = self
+                .plugin_sessions
+                .values()
+                .map(|c| c.delivered.load(Ordering::Acquire))
+                .min()
+                .unwrap_or(self.outbox_seq);
+            while self.outbox.front().is_some_and(|d| d.seq <= floor) {
+                self.outbox.pop_front();
+            }
+            if self.outbox.len() <= MAX_PENDING_DELTAS {
+                return;
+            }
+            let Some(victim) = self
+                .plugin_sessions
+                .iter()
+                .filter(|(_, c)| !c.attached)
+                .min_by_key(|(_, c)| c.delivered.load(Ordering::Acquire))
+                .map(|(id, _)| id.clone())
+            else {
+                return;
+            };
+            tracing::info!(session = %victim, "detached plugin session fell too far behind; it will re-bootstrap");
+            self.plugin_sessions.remove(&victim);
+        }
     }
 
-    /// Forgets the buffer and assigns a new id. Called when the buffer
-    /// overflows or when a fresh handshake is in progress and old deltas
-    /// would be misleading.
-    ///
-    /// Race analysis: this method takes `&mut self` and every caller goes
-    /// through `state.write().await` on the surrounding `RwLock`, which
-    /// serializes all rotations and resume-checks. There is no window in
-    /// which a resume can read a partially-rotated state — the resume's
-    /// `if guard.session_id == claimed` runs under the same write lock.
-    /// The audit-trail entries below give post-mortem visibility when the
-    /// plugin reports "lost state" — pairing a session-end timestamp to
-    /// the rotation reason explains why a resume was rejected.
-    pub fn rotate_session_id(&mut self, reason: &str) {
-        let new_id = uuid::Uuid::new_v4().to_string();
-        let old_id = std::mem::replace(&mut self.session_id, new_id.clone());
-        self.pending_deltas.clear();
-        // A4: in-flight Studio-direction pushes belong to the old session. The
-        // next connection re-bootstraps the whole tree, so a lingering
-        // `pending_applies` entry (and its deferred `tree_base` advance) would
-        // be meaningless — drop them with the buffer.
-        self.pending_applies.clear();
-        self.rotation_count = self.rotation_count.saturating_add(1);
-        tracing::info!(
-            old = %old_id,
-            new = %new_id,
-            reason,
-            count = self.rotation_count,
-            "session id rotated"
-        );
-        if let Err(e) = persist_session_id(&self.root, &self.session_id) {
-            tracing::warn!(error = ?e, "could not persist rotated session id");
+    pub fn open_plugin_session(&mut self) -> (String, Arc<AtomicU64>) {
+        if !self.plugin_sessions.values().any(|c| c.attached) {
+            self.pending_applies.clear();
         }
-        // Audit so "session rotated; resume rejected" is reconstructable
-        // from disk after the daemon has long since exited. `path` field
-        // doubles as the rotation reason — slightly abusing the schema
-        // but keeps the audit log a single uniform sequence.
-        crate::audit::record(
-            &self.root.clone(),
-            &crate::audit::Entry {
-                ts: crate::audit::now_rfc3339(),
-                kind: crate::audit::Kind::SessionRotated,
-                path: reason,
-                sha_before: Some(&old_id),
-                sha_after: Some(&new_id),
-                session_id: &new_id,
-                note: None,
+        let id = uuid::Uuid::new_v4().to_string();
+        let delivered = Arc::new(AtomicU64::new(self.outbox_seq));
+        self.plugin_sessions.insert(
+            id.clone(),
+            PluginCursor {
+                delivered: delivered.clone(),
+                attached: true,
             },
         );
+        (id, delivered)
+    }
+
+    pub fn resume_plugin_session(&mut self, id: &str) -> Option<Arc<AtomicU64>> {
+        let cursor = self.plugin_sessions.get_mut(id)?;
+        cursor.attached = true;
+        Some(cursor.delivered.clone())
+    }
+
+    pub fn detach_plugin_session(&mut self, id: &str) {
+        if let Some(cursor) = self.plugin_sessions.get_mut(id) {
+            cursor.attached = false;
+        }
+        self.trim_outbox();
+    }
+
+    pub fn end_plugin_session(&mut self, id: &str) {
+        self.plugin_sessions.remove(id);
+        self.trim_outbox();
+    }
+
+    pub fn frames_after(&self, delivered: u64, session: &str) -> (Vec<Arc<ServerMsg>>, u64) {
+        let frames = self
+            .outbox
+            .iter()
+            .filter(|d| d.seq > delivered && d.origin.as_deref() != Some(session))
+            .map(|d| d.msg.clone())
+            .collect();
+        (frames, self.outbox_seq.max(delivered))
+    }
+
+    pub fn studio_intent_sha(&self, path: &str) -> Option<&str> {
+        match self.pending_applies.get(path) {
+            Some(pending) => pending.entry.as_ref().map(|e| e.sha256.as_str()),
+            None => self.tree_studio.get(path).map(|e| e.sha256.as_str()),
+        }
+    }
+
+    pub fn resume_frames(&self, delivered: u64, session: &str) -> (Vec<Arc<ServerMsg>>, u64) {
+        let (frames, last) = self.frames_after(delivered, session);
+        let mut covered: HashSet<String> = HashSet::new();
+        let mut out: Vec<Arc<ServerMsg>> = Vec::new();
+        for frame in frames {
+            let current = match &*frame {
+                ServerMsg::FileChanged { path, sha256, .. } | ServerMsg::FileCreated { path, sha256, .. } => {
+                    Some((path, self.studio_intent_sha(path) == Some(sha256.as_str())))
+                }
+                ServerMsg::FileDeleted { path } => Some((path, self.studio_intent_sha(path).is_none())),
+                _ => None,
+            };
+            match current {
+                Some((_, false)) => continue,
+                Some((path, true)) => {
+                    covered.insert(path.clone());
+                }
+                None => {}
+            }
+            out.push(frame);
+        }
+        let mut unconfirmed: Vec<(&String, &PendingApply)> = self
+            .pending_applies
+            .iter()
+            .filter(|(path, _)| !covered.contains(*path))
+            .collect();
+        unconfirmed.sort_by(|a, b| a.0.cmp(b.0));
+        out.extend(unconfirmed.into_iter().map(|(path, pending)| Arc::new(pending.frame(path))));
+        (out, last)
     }
 
     /// Walks every `$path`-mapped directory and seeds `tree_fs` + `meta`.
@@ -1207,6 +1264,44 @@ fn persist_session_id(root: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbox_holds_frames_for_a_detached_session_until_it_falls_too_far_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"T","tree":{"ReplicatedStorage":{"$path":"src"}}}"#,
+        )
+        .expect("write project");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        let project = Project::load(&root.join("default.project.json")).expect("load project");
+        let mut state = ProjectState::bootstrap(root, project, false, false).expect("bootstrap");
+        let ping = |seq| Arc::new(ServerMsg::Pong { seq });
+
+        let (live, live_cursor) = state.open_plugin_session();
+        let (away, _) = state.open_plugin_session();
+        state.detach_plugin_session(&away);
+        for seq in 0..10 {
+            state.publish(None, ping(seq));
+            live_cursor.store(state.outbox_seq, Ordering::Release);
+        }
+        assert_eq!(state.outbox.len(), 10, "frames the detached session has not seen are kept");
+        assert_eq!(state.frames_after(0, &away).0.len(), 10);
+
+        state.end_plugin_session(&away);
+        assert!(state.outbox.is_empty(), "nothing is kept once every session has seen it");
+
+        let (away, _) = state.open_plugin_session();
+        state.detach_plugin_session(&away);
+        for seq in 0..(MAX_PENDING_DELTAS as u64 + 5) {
+            state.publish(Some(live.clone()), ping(seq));
+            live_cursor.store(state.outbox_seq, Ordering::Release);
+        }
+        assert!(state.resume_plugin_session(&away).is_none(), "an overflowed session must re-bootstrap");
+        assert!(state.resume_plugin_session(&live).is_some());
+        assert!(state.frames_after(0, &live).0.is_empty(), "a session never gets its own frames");
+    }
 
     #[test]
     fn claim_disk_name_escapes_unportable_and_case_colliding_names() {

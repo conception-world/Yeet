@@ -95,7 +95,6 @@ async fn plugin_edit_during_an_open_conflict_is_kept_in_the_conflict_view() -> R
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: resume replays frames already delivered live and rolls Studio back"]
 async fn resume_does_not_replay_frames_the_plugin_already_received_live() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "v0\n")])?;
     let daemon = ws.start()?;
@@ -125,7 +124,6 @@ async fn resume_does_not_replay_frames_the_plugin_already_received_live() -> Res
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: delta buffer never drained while connected, overflow rotates the session"]
 async fn long_session_with_over_1000_broadcasts_keeps_the_session_resumable() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "0")])?;
     let daemon = ws.start()?;
@@ -264,7 +262,6 @@ async fn two_plugins_on_one_daemon_both_converge_to_disk() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "BUG: every cold hello rotates the single session id"]
 async fn second_studio_connecting_does_not_force_the_first_into_a_full_rebootstrap() -> Result<()> {
     let ws = Workspace::with_text(&[("src/A.luau", "a0")])?;
     let daemon = ws.start()?;

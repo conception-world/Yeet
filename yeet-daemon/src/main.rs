@@ -1547,6 +1547,10 @@ fn sort_paths_for_apply<S: AsRef<str>>(paths: &mut [S]) {
     });
 }
 
+tokio::task_local! {
+    static PLUGIN_SESSION: String;
+}
+
 // ─── Shared reconciliation helper ───────────────────────────────────────────
 
 /// Runs `merge_file` for `path` and applies the outcome, including I/O and
@@ -4995,33 +4999,27 @@ async fn run_plugin_session(
     snapshot: Vec<StudioFileSnapshot>,
     claimed_session: Option<String>,
 ) -> Result<()> {
-    // E7 resume path: if the plugin echoes back the current session_id, we
-    // skip bootstrap and replay buffered events. The drain *and* the new
-    // broadcast subscription must be created under the same write lock that
-    // `broadcast_server_msg` takes — otherwise an event sent between drain
-    // and subscribe would either be delivered twice (in both the drain Vec
-    // and the new subscription) or lost entirely.
-    let resume_outcome: Option<(Vec<ServerMsg>, broadcast::Receiver<Arc<ServerMsg>>)> =
-        if let Some(claimed) = claimed_session.as_deref() {
+    let resumed = match claimed_session.as_deref() {
+        Some(claimed) => {
             let mut guard = state.write().await;
-            if guard.session_id == claimed {
-                let frames = guard.drain_deltas();
-                let rx = bcast_tx.subscribe();
-                Some((frames, rx))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+            guard
+                .resume_plugin_session(claimed)
+                .map(|cursor| (claimed.to_owned(), cursor, guard.outbox_tx.subscribe()))
+        }
+        None => None,
+    };
 
-    let mut bcast_rx = if let Some((frames, rx)) = resume_outcome {
+    let (session, delivered, mut outbox_rx) = if let Some((session, delivered, rx)) = resumed {
+        let (frames, last) = state
+            .read()
+            .await
+            .resume_frames(delivered.load(std::sync::atomic::Ordering::Acquire), &session);
         let count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
         info!(%peer, replayed = count, "plugin resumed");
         write_frame(
             &mut writer,
             &ServerMsg::Resumed {
-                session_id: claimed_session.unwrap_or_default(),
+                session_id: session.clone(),
                 replayed: count,
             },
         )
@@ -5029,18 +5027,15 @@ async fn run_plugin_session(
         for frame in frames {
             write_frame(&mut writer, &frame).await?;
         }
-        rx
+        delivered.store(last, std::sync::atomic::Ordering::Release);
+        (session, delivered, rx)
     } else {
         if claimed_session.is_some() {
             info!(%peer, "claimed session_id did not match; falling back to full handshake");
         }
-        // Fresh plugin session. Rotate the session id (and clear the buffer)
-        // so an old plugin holding the previous id can't accidentally resume
-        // into a stale view. Subscribe inside the same lock so handshake-time
-        // broadcasts land in the new bcast_rx (the plugin de-dups via sha).
-        let (new_session_id, rx, project_root, daemon_id) = {
+        let (session, delivered, rx, project_root, daemon_id) = {
             let mut guard = state.write().await;
-            guard.rotate_session_id("plugin handshake (no resume)");
+            let (session, delivered) = guard.open_plugin_session();
             let root = guard.root.display().to_string();
             // Derived from the same root, but independently of the
             // `project_root` string above: that one is left exactly as it was
@@ -5050,7 +5045,7 @@ async fn run_plugin_session(
             // guard on upgrade. `daemon_id_for` normalizes internally, so the
             // id still matches the one discovery and the registry report.
             let id = registry::daemon_id_for(&guard.root);
-            (guard.session_id.clone(), bcast_tx.subscribe(), root, id)
+            (session, delivered, guard.outbox_tx.subscribe(), root, id)
         };
         let (conflicts, initial_files, project) = handshake(&state, snapshot, &bcast_tx).await?;
         if !conflicts.is_empty() {
@@ -5061,7 +5056,7 @@ async fn run_plugin_session(
             &ServerMsg::ProjectOpened {
                 project,
                 initial_files,
-                session_id: new_session_id,
+                session_id: session.clone(),
                 // CARGO_PKG_VERSION is the daemon's own version baked
                 // in at compile time — no runtime config needed.
                 daemon_version: format!("{}+{}", env!("CARGO_PKG_VERSION"), BUILD_STAMP),
@@ -5088,9 +5083,31 @@ async fn run_plugin_session(
             )
             .await?;
         }
-        rx
+        (session, delivered, rx)
     };
 
+    let result = plugin_session_loop(
+        &state, &sessions, &bcast_tx, peer, &mut writer, &mut reader, &session, &delivered, &mut outbox_rx,
+    )
+    .await;
+    state.write().await.detach_plugin_session(&session);
+    info!(%peer, "plugin disconnected");
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn plugin_session_loop(
+    state: &SharedState,
+    sessions: &Arc<Mutex<SyncbackSessions>>,
+    bcast_tx: &broadcast::Sender<Arc<ServerMsg>>,
+    peer: SocketAddr,
+    writer: &mut WsWriter,
+    reader: &mut WsReader,
+    session: &str,
+    delivered: &std::sync::atomic::AtomicU64,
+    outbox_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<()> {
+    let state = state.clone();
     let idle_timeout = std::time::Duration::from_secs(WS_IDLE_TIMEOUT_SECS);
     let mut idle_check =
         tokio::time::interval(std::time::Duration::from_secs(WS_IDLE_CHECK_SECS));
@@ -5098,9 +5115,8 @@ async fn run_plugin_session(
     // otherwise queue up multiple ticks back-to-back and kill the loop).
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // A4/M14: sweep `pending_applies` for pushes that never got a `FileApplied`
-    // (old plugin / lost frame) and advance them past the timeout. Runs on its
-    // own short cadence so the fallback latency is a few seconds, not the 30s
-    // idle-check period.
+    // or were NAKed, and re-push them. Runs on its own short cadence so the
+    // retry latency is a few seconds, not the 30s idle-check period.
     let mut apply_sweep =
         tokio::time::interval(std::time::Duration::from_secs(APPLY_SWEEP_CHECK_SECS));
     apply_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5111,31 +5127,26 @@ async fn run_plugin_session(
     let mut limiter_last_refill = std::time::Instant::now();
     loop {
         tokio::select! {
-            msg = bcast_rx.recv() => match msg {
-                Ok(m) => {
-                    if let Err(e) = write_frame(&mut writer, &m).await {
+            changed = outbox_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let (frames, last) = state
+                    .read()
+                    .await
+                    .frames_after(delivered.load(std::sync::atomic::Ordering::Acquire), session);
+                let mut failed = false;
+                for frame in frames {
+                    if let Err(e) = write_frame(writer, &frame).await {
                         warn!(%peer, error = ?e, "send failed; dropping client");
+                        failed = true;
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    // The broadcast ring overran this client. Events are gone
-                    // from `bcast_rx`, but `record_delta` stored every one in
-                    // `pending_deltas` under the same write lock as the send,
-                    // so closing here triggers the plugin's Reconnect, which
-                    // resumes with the current session_id and drains the
-                    // missed frames via `Resumed`. If `pending_deltas` itself
-                    // overflowed (>MAX_PENDING_DELTAS), `record_delta` will
-                    // have rotated the session_id and the resume falls back to
-                    // a full bootstrap — also correct.
-                    warn!(
-                        %peer,
-                        skipped = n,
-                        "broadcast lag; closing client to force resume from pending_deltas"
-                    );
+                if failed {
                     break;
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                delivered.store(last, std::sync::atomic::Ordering::Release);
             },
             incoming = reader.next() => match incoming {
                 None | Some(Ok(Message::Close(_))) => break,
@@ -5162,10 +5173,14 @@ async fn run_plugin_session(
                     }
                     limiter_tokens -= 1.0;
                     let mut reply: Option<ServerMsg> = None;
-                    let dispatched =
-                        dispatch_client_frame(&state, &sessions, &frame, &bcast_tx, &mut reply).await;
+                    let dispatched = PLUGIN_SESSION
+                        .scope(
+                            session.to_owned(),
+                            dispatch_client_frame(&state, sessions, &frame, bcast_tx, &mut reply),
+                        )
+                        .await;
                     if let Some(msg) = reply
-                        && let Err(e) = write_frame(&mut writer, &msg).await
+                        && let Err(e) = write_frame(writer, &msg).await
                     {
                         warn!(%peer, error = ?e, "send failed; dropping client");
                         break;
@@ -5179,7 +5194,7 @@ async fn run_plugin_session(
                         // refusing, deadlock recovery, etc.) is invisible.
                         broadcast_server_msg(
                             &state,
-                            &bcast_tx,
+                            bcast_tx,
                             ServerMsg::SyncError {
                                 kind: SyncErrorKind::HandlerFailed,
                                 path: String::new(),
@@ -5212,14 +5227,12 @@ async fn run_plugin_session(
                 // Studio-direction push within a round-trip, so this normally
                 // finds nothing; it only fires for a pre-A4 plugin that never
                 // sends FileApplied, or a genuinely lost ACK.
-                if let Err(e) = sweep_pending_applies(&state, &bcast_tx).await {
+                if let Err(e) = sweep_pending_applies(&state, bcast_tx).await {
                     warn!(%peer, error = ?e, "sweep_pending_applies failed");
                 }
             }
         }
     }
-
-    info!(%peer, "plugin disconnected");
     Ok(())
 }
 
@@ -5956,12 +5969,13 @@ async fn dispatch_client_frame(
         }
         ClientMsg::SessionEnd {} => {
             // Plugin announced clean shutdown (Studio reload, dock close,
-            // place close). Rotate the session id immediately so the next
-            // reconnect is forced through a full handshake instead of
-            // attempting a resume that would replay deltas at instances
-            // the new plugin instance does not know about.
-            let mut guard = state.write().await;
-            guard.rotate_session_id("plugin SessionEnd received");
+            // place close). Forget its session so the next reconnect is
+            // forced through a full handshake instead of attempting a resume
+            // that would replay deltas at instances the new plugin instance
+            // does not know about.
+            if let Ok(session) = PLUGIN_SESSION.try_with(Clone::clone) {
+                state.write().await.end_plugin_session(&session);
+            }
             Ok(())
         }
         ClientMsg::Ping { seq } => {
@@ -6498,9 +6512,7 @@ async fn broadcast_server_msg(
     ) {
         guard.mark_sourcemap_dirty();
     }
-    guard.record_delta((*arc).clone());
-    // If no receivers exist (no clients connected), broadcast returns an
-    // error — ignore it, the buffered copy is what counts for resume.
+    guard.publish(None, arc.clone());
     let _ = bcast_tx.send(arc);
 }
 
