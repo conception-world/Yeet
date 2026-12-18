@@ -1754,9 +1754,6 @@ tokio::task_local! {
 
 // ─── Shared reconciliation helper ───────────────────────────────────────────
 
-/// Runs `merge_file` for `path` and applies the outcome, including I/O and
-/// broadcasts. Caller is expected to have already updated whichever tree
-/// triggered the change.
 async fn pair_before_create(
     state: &SharedState,
     path: &str,
@@ -1796,6 +1793,9 @@ async fn pair_before_create(
     guard.name_aliases.iter().find(|(_, d)| d.as_str() == path).map(|(s, _)| s.clone()).or_else(|| Some(path.to_owned()))
 }
 
+/// Runs `merge_file` for `path` and applies the outcome, including I/O and
+/// broadcasts. Caller is expected to have already updated whichever tree
+/// triggered the change.
 async fn reconcile_path(
     state: &SharedState,
     path: &str,
@@ -1871,6 +1871,9 @@ async fn apply_outcome(
                 .get(path)
                 .cloned()
                 .or_else(|| guard.tree_studio.get(path).cloned());
+            if guard.tree_studio.get(path).map(|e| &e.sha256) == new_base.as_ref().map(|e| &e.sha256) {
+                guard.unconfirmed_base.remove(path);
+            }
             match new_base {
                 Some(e) => {
                     guard.tree_base.insert(path.to_owned(), e);
@@ -3044,8 +3047,7 @@ async fn flush_base(state: &SharedState) {
     };
     let written = match encoded {
         Ok(bytes) => tokio::task::spawn_blocking(move || {
-            yeet_daemon::state::save_unconfirmed_base(&root, &unconfirmed)?;
-            tree::write_base_tree_bytes(&root, &bytes)
+            yeet_daemon::state::persist_base_files(&root, &bytes, &unconfirmed)
         })
             .await
             .map_err(anyhow::Error::from)

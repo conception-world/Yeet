@@ -348,8 +348,14 @@ impl ProjectState {
         state.tree_base = persisted.unwrap_or_default();
         state.rescan_fs()?;
         if has_base {
-            state.unconfirmed_base =
-                load_unconfirmed_base(root).unwrap_or_else(|| state.tree_base.keys().cloned().collect());
+            if let Some(keys) = load_unconfirmed_base(root) {
+                state.unconfirmed_base = keys;
+            } else {
+                state.unconfirmed_base = state.tree_base.keys().cloned().collect();
+                if let Err(e) = save_unconfirmed_base(root, &state.unconfirmed_base) {
+                    tracing::warn!(error = ?e, "could not persist the unconfirmed base");
+                }
+            }
         } else {
             // First run: trust whatever's on disk as the canonical base.
             state.tree_base.clone_from(&state.tree_fs);
@@ -1167,12 +1173,6 @@ impl ProjectState {
         })
     }
 
-    /// Signals the background writer that the tracked file set changed shape
-    /// (M1). Cheap and best-effort: a full/closed channel just means a rewrite
-    /// is already scheduled or the daemon is shutting down. Callers already
-    /// holding the write lock invoke this for free; a content-only edit must
-    /// NOT call it — the writer's signature guard would skip the rewrite anyway,
-    /// but keeping the trigger structural avoids waking it needlessly.
     pub fn rekey_unconfirmed(&mut self, old_prefix: &str, new_prefix: &str) {
         let moved: Vec<String> = self.unconfirmed_base.iter().filter(|k| k.starts_with(old_prefix)).cloned().collect();
         for key in moved {
@@ -1186,6 +1186,12 @@ impl ProjectState {
             || self.tree_studio.get(path).zip(self.tree_base.get(path)).is_some_and(|(s, b)| s.sha256 == b.sha256)
     }
 
+    /// Signals the background writer that the tracked file set changed shape
+    /// (M1). Cheap and best-effort: a full/closed channel just means a rewrite
+    /// is already scheduled or the daemon is shutting down. Callers already
+    /// holding the write lock invoke this for free; a content-only edit must
+    /// NOT call it — the writer's signature guard would skip the rewrite anyway,
+    /// but keeping the trigger structural avoids waking it needlessly.
     pub fn mark_sourcemap_dirty(&self) {
         if let Some(tx) = &self.sourcemap_tx {
             let _ = tx.send(());
@@ -1519,9 +1525,17 @@ pub fn save_unconfirmed_base(root: &Path, keys: &HashSet<String>) -> Result<()> 
     write_json_atomic(root, UNCONFIRMED_BASE_FILE, &keys.iter().collect::<std::collections::BTreeSet<_>>())
 }
 
+pub fn persist_base_files(root: &Path, base_bytes: &[u8], unconfirmed: &HashSet<String>) -> Result<()> {
+    let mut widened = load_unconfirmed_base(root).unwrap_or_default();
+    widened.extend(unconfirmed.iter().cloned());
+    save_unconfirmed_base(root, &widened)?;
+    tree::write_base_tree_bytes(root, base_bytes)?;
+    save_unconfirmed_base(root, unconfirmed)
+}
+
 fn load_unconfirmed_base(root: &Path) -> Option<HashSet<String>> {
     match std::fs::read(root.join(UNCONFIRMED_BASE_FILE)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(HashSet::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             tracing::warn!(error = %e, "unconfirmed base unreadable; treating every base entry as unconfirmed");
             None
@@ -1549,6 +1563,19 @@ fn persist_session_id(root: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crash_before_the_base_tree_write_never_leaves_fewer_keys_unconfirmed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let before: HashSet<String> = ["src/A.luau".to_owned(), "src/B.luau".to_owned()].into();
+        save_unconfirmed_base(root, &before).expect("seed set");
+        std::fs::create_dir_all(root.join(".yeet/base-tree.msgpack.tmp/blocker")).expect("block the base write");
+        let after: HashSet<String> = ["src/B.luau".to_owned(), "src/C.luau".to_owned()].into();
+        assert!(persist_base_files(root, b"base", &after).is_err());
+        let on_disk = load_unconfirmed_base(root).expect("set readable");
+        assert!(on_disk.is_superset(&before) && on_disk.is_superset(&after), "{on_disk:?}");
+    }
 
     #[test]
     fn outbox_holds_frames_for_a_detached_session_until_it_falls_too_far_behind() {

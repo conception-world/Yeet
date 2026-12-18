@@ -384,3 +384,39 @@ async fn renaming_a_file_on_disk_keeps_its_base_unconfirmed() -> Result<()> {
     assert_eq!(preview.get("src/B.luau"), Some(&row("unknown", None)), "{preview:?}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base_left_by_an_older_daemon_counts_as_unconfirmed() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'disk'\n"), ("src/B.luau", "return 'b'\n")])?;
+    let mut first = ws.start()?;
+    first.kill();
+    std::fs::remove_file(ws.abs(".yeet/unconfirmed-base.json"))?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.files.clear();
+    plugin.files.insert("src/A.luau".into(), "return 'studio'\n".into());
+    plugin.files.insert("src/B.luau".into(), "return 'b'\n".into());
+    let preview = rows(&plugin.report_snapshot().await?);
+    assert_eq!(preview.get("src/A.luau"), Some(&row("unknown", None)), "{preview:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn studio_and_disk_agreeing_on_new_content_confirms_the_base() -> Result<()> {
+    let ws = Workspace::with_text(&[("src/A.luau", "return 'seed'\n"), ("src/B.luau", "return 'b'\n")])?;
+    let daemon = ws.start()?;
+    let mut plugin = daemon.plugin().await?;
+    plugin.ack = false;
+    ws.write("src/A.luau", b"return 'both'\n");
+    plugin.wait_path("file_changed", "src/A.luau", Duration::from_secs(3)).await?;
+    plugin.edit("src/A.luau", "return 'both'\n").await?;
+    plugin.pump(Duration::from_millis(300), Duration::from_millis(1000)).await;
+    let adopted = daemon.log_lines("outcome=\"adopt_base\"");
+    assert!(!adopted.is_empty(), "setup did not reach AdoptBase: {:?}", daemon.log_lines("merge outcome"));
+    plugin.files.clear();
+    plugin.files.insert("src/A.luau".into(), "return 'studio later'\n".into());
+    plugin.files.insert("src/B.luau".into(), "return 'b'\n".into());
+    let preview = rows(&plugin.report_snapshot().await?);
+    assert_eq!(preview.get("src/A.luau"), Some(&row("studio", Some("keep_studio"))), "{preview:?}");
+    Ok(())
+}
