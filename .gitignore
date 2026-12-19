@@ -48,3 +48,13 @@ sourcemap.json
 # still ignores the build dir if `npm run docs:build` runs first)
 docs-site/.vitepress/cache/
 docs-site/.vitepress/dist/
+
+# Local agent setup and audit notes
+.agents/
+.claude/
+CLAUDE.md
+skills-lock.json
+AUDITORIA-YEET.md
+
+# Release binaries are built by CI
+*.exe
