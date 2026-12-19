@@ -3,6 +3,11 @@ name: release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to release, e.g. v0.7.0
+        required: true
 
 permissions:
   contents: write
@@ -13,12 +18,16 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Check the tag matches every version
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          tag="${TAG#v}"
           ext=$(node -p "require('./yeet-extension/package.json').version")
           daemon=$(grep -m1 '^version' yeet-daemon/Cargo.toml | cut -d'"' -f2)
           plugin=$(grep -m1 '^local PLUGIN_VERSION' yeet-plugin/src/ui/Widget.luau | cut -d'"' -f2)
@@ -48,15 +57,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download v7.6.1 -R rojo-rbx/rojo -p rojo-7.6.1-windows-x86_64.zip -D "$RUNNER_TEMP"
-          unzip -o "$RUNNER_TEMP/rojo-7.6.1-windows-x86_64.zip" -d "$RUNNER_TEMP/rojo"
+          7z x -y -o"$RUNNER_TEMP/rojo" "$RUNNER_TEMP/rojo-7.6.1-windows-x86_64.zip"
           "$RUNNER_TEMP/rojo/rojo.exe" build yeet-plugin -o Yeet.rbxm
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
           cp yeet-daemon/target/release/yeet-daemon.exe yeet-daemon-windows-x64.exe
-          gh release create "$GITHUB_REF_NAME" --title "Yeet $GITHUB_REF_NAME" --notes-file notes.md \
+          gh release create "$TAG" --title "Yeet $TAG" --notes-file notes.md \
             yeet-daemon-windows-x64.exe "yeet-extension/yeet-$version.vsix" Yeet.rbxm
