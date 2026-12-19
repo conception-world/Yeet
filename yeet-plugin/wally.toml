@@ -9,6 +9,7 @@ name = "conception-world/yeet-plugin"
 version = "0.7.0"
 registry = "https://github.com/UpliftGames/wally-index"
 realm = "shared"
+license = "MIT"
 
 [dependencies]
 Roact = "roblox/roact@1.4.4"

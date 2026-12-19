@@ -2,6 +2,7 @@
 name    = "yeet-daemon"
 version = "0.7.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 tokio              = { version = "1",   features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "sync", "time"] }
