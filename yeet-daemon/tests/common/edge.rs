@@ -240,7 +240,7 @@ impl Daemon {
 
     pub async fn extension(&self) -> Result<(Ws, Value)> {
         let (mut ws, _) = connect_async(self.url()).await.context("ws connect")?;
-        let hello = json!({"type": "hello", "version": "0.6.2", "role": "extension", "studio_snapshot": [], "auth_token": self.token()});
+        let hello = json!({"type": "hello", "version": "0.7.0", "role": "extension", "studio_snapshot": [], "auth_token": self.token()});
         ws.send(Message::Text(hello.to_string())).await.context("send hello")?;
         let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
             .await
@@ -294,7 +294,7 @@ impl Plugin {
         let (mut ws, _) = connect_async(url).await.context("ws connect")?;
         let mut hello = json!({
             "type": "hello",
-            "version": "0.3.0",
+            "version": "0.7.0",
             "role": "plugin",
             "studio_snapshot": snapshot,
             "request_bootstrap_preview": true,

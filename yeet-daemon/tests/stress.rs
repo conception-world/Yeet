@@ -129,7 +129,7 @@ fn bootstrap_preview_with_848_files_emits_single_bulk_sync_preview() -> Result<(
         let (mut plugin, _resp) = connect_async(request).await.context("ws connect")?;
         let hello = json!({
             "type": "hello",
-            "version": "0.3.0",
+            "version": "0.7.0",
             "role": "plugin",
             "studio_snapshot": [],
             "request_bootstrap_preview": true,

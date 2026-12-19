@@ -15,7 +15,7 @@ async fn plugin_hello(daemon: &common::TestDaemon, place_id: Option<u64>) -> Res
     let (mut ws, _resp) = connect_async(request).await.context("ws connect")?;
     let mut hello = json!({
         "type": "hello",
-        "version": "0.3.0",
+        "version": "0.7.0",
         "role": "plugin",
         "studio_snapshot": [],
         "auth_token": daemon.auth_token(),

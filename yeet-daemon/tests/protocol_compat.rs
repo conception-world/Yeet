@@ -24,14 +24,9 @@ async fn pre_compat_version_rejected_at_handshake() -> Result<()> {
     let request = daemon.ws_url().into_client_request().context("uri")?;
     let (mut ws, _resp) = connect_async(request).await.context("ws connect")?;
 
-    // "0.1.99" is below the current floor of "0.2.0" by semver
-    // precedence (minor 1 < minor 2). The daemon should bail and
-    // close the socket. The floor was lowered to 0.2.0 to accept
-    // the plugin layout cached by Studio across reloads; anything
-    // truly below that range is still rejected.
     let hello = json!({
         "type": "hello",
-        "version": "0.1.99",
+        "version": "0.6.2",
         "role": "plugin",
         "studio_snapshot": [],
     });
@@ -39,19 +34,21 @@ async fn pre_compat_version_rejected_at_handshake() -> Result<()> {
         .await
         .context("send hello")?;
 
-    // The daemon's handshake bails via `?`, which propagates up and the
-    // tokio task closes the WebSocket. From the client perspective the
-    // stream returns either Close or None within a short window.
+    let mut told = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
         let step = Duration::from_millis(200);
         match tokio::time::timeout(step, ws.next()).await {
-            Ok(None) | Ok(Some(Ok(Message::Close(_)))) => return Ok(()),
-            Ok(Some(Err(_))) => return Ok(()),
-            // Daemon emits "client connected" log and bails — no text
-            // frames should reach us. Anything else is a regression.
+            Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) => {
+                assert!(told, "an old plugin should be told to update before the socket closes");
+                return Ok(());
+            }
             Ok(Some(Ok(Message::Text(t)))) => {
-                panic!("expected disconnect, got text frame: {t}");
+                let frame: serde_json::Value = serde_json::from_str(&t)?;
+                assert_eq!(frame["type"], "sync_error", "only the update notice may arrive, got {t}");
+                assert_eq!(frame["kind"], "incompatible_version");
+                assert!(frame["reason"].as_str().unwrap_or("").contains("Update the Yeet plugin to 0.7.0"));
+                told = true;
             }
             Ok(Some(Ok(_))) | Err(_) => continue,
         }

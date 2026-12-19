@@ -1,49 +1,93 @@
 # Changelog
 
-All notable changes to the Yeet VS Code extension are documented here.
+All notable changes to Yeet (the daemon, the Studio plugin and the editor
+extension) are documented here. The three parts share one version number.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.6.2] — Active place for AI agents
+## [0.7.0] — No lost files, faster connect, safer with several developers
+
+### Upgrade all three parts together
+- The plugin, the daemon and the editor extension must all be 0.7.0. The
+  daemon refuses a 0.6 plugin and tells it to update. The plugin refuses a
+  daemon older than 0.7.0 and marks that project "update" in the project list.
+  A 0.6 plugin with a 0.7 daemon could lose an `init` script's disk version
+  when a folder was renamed, which is why the floor moved.
+- Discovery replies now carry `min_plugin_version`, so a future plugin can say
+  "update this plugin" instead of failing to connect.
 
 ### Added
-- The plugin now sends its `place_id` in the Hello frame (omitted for a place
-  that has never been saved). The daemon writes `<project>/.yeet/active-place.json`
+- The plugin sends its `place_id` in the Hello frame (omitted for a place that
+  was never saved). The daemon writes `<project>/.yeet/active-place.json`
   (`{"placeId": N}`) when a plugin session starts, so an AI agent can bind the
-  Studio MCP to the same place Yeet is syncing. The field is optional on the wire;
-  older plugins keep working and simply never write the file.
-
-### Changed
-- `PlaceId` was previously never sent to the daemon. It still takes no part in
+  Studio MCP to the place Yeet is syncing. `place_id` takes no part in
   authorization and is not logged.
 - Editors can stop the daemon cleanly: an authenticated extension sends
-  `{"type":"shutdown"}` and the daemon unregisters and exits, instead of being
-  force-killed with a stale registry row left behind.
+  `{"type":"shutdown"}` and the daemon flushes pending work, unregisters and
+  exits. Ctrl-C flushes too.
+- IDE hosts get startup progress, an `auth_ok` reply and the name of the editor
+  that owns the daemon.
+- Team Create: an option to write only your own edits to disk. It is off by
+  default and filters only collaborators' `Source` edits.
+- The bootstrap preview shows which side changed since the last sync.
 
-### Fixed
-- **Connecting to a large place took ~40 s.** The bootstrap walk yielded a
-  whole frame every 200 instances; a place with 465k mapped instances waited
-  ~2300 frames. It now yields on an 8 ms frame budget (0.56 s on the same place).
-- **The plugin stopped retrying after a refused connect.** A socket error now
-  counts as a lost connection and schedules a reconnect. From the second retry
-  on, the plugin also rescans the port window for the same project, so a daemon
-  that restarted on another port is found again.
-- A late close or message from an older socket can no longer clear the live
-  connection, and a disconnect no longer reports a stale close afterwards.
-- **Long sessions lost their resume buffer.** Heartbeat pongs were recorded as
-  replayable deltas; after a few hours the buffer overflowed and the next
-  reconnect did a full bootstrap. Pongs now go only to the plugin that pinged.
-- A disconnect or reconnect during the bootstrap walk could send a stale Studio
-  snapshot into the next session and open a second sync preview.
-- The picker could not see daemons on ports 34878–34881 while connected.
-- The plugin no longer starts inside Play/Run test DataModels.
-- The pairing token is saved under the daemon that issued it, not whichever one
-  was selected before.
-- Daemon: registry upkeep no longer delays the first connection or opens a
-  socket to the daemon's own port; silent sockets are dropped after 5 s instead
-  of holding a connection slot forever; audit.log lines no longer interleave;
-  a second editor extension no longer kicks the first one off (Fluw and VS Code
-  on the same project used to disconnect each other in a loop).
+### Changed
+- One daemon per project root.
+- The conflict resolver has no default side, the sync preview never preselects
+  a deletion, and "resolve all" never picks one.
+- While paused, the plugin shows it and refuses daemon pushes.
+- Each place stays bound to the project it last synced with.
+
+### Fixed: no lost files
+- Before overwriting or deleting a file, the daemon copies the disk bytes to
+  `.yeet/backup/` when they differ from the last synced version. It also backs
+  up the files a Studio folder-rename merge drops and the file a Studio rename
+  replaces.
+- A disk edit the file watcher has not reported yet is merged, not overwritten
+  or deleted.
+- The plugin never overwrites or deletes a Studio edit the daemon has not seen,
+  and refuses daemon pushes that did not land in Studio.
+- Edits made while offline or connecting are buffered and replayed. A full
+  outgoing queue forces a full handshake instead of a lossy resume.
+- A resume replays only what that plugin missed, and merges the Studio edits
+  carried in its Hello.
+- Applies Studio never confirmed are pushed again instead of advancing the base;
+  the unconfirmed base is saved across restarts.
+- Folders that hold non-script files are never deleted. Empty folders the
+  plugin created are removed after a delete or rename.
+- Line endings are kept per line when Studio edits a file with mixed endings.
+- The daemon starts despite a corrupt base tree or a non-UTF-8 script.
+- Plugin frames are throttled instead of dropped.
+
+### Fixed: renames and names
+- Folder renames are detected from either side, also when a child changed at
+  the same time. Disk renames pair whichever half arrives first, a partial
+  folder rename pairs only on matching content, and Studio's echo of a disk
+  rename is ignored.
+- Studio names that are not portable or that differ only by case are escaped
+  the same way in folders, renames and the sourcemap. The aliases are written
+  atomically and paired again on a fresh clone.
+- A file deleted and recreated in place is not treated as a Studio delete.
+
+### Fixed: connection and speed
+- Connecting to a large place took about 40 s. The bootstrap walk now yields on
+  an 8 ms frame budget (0.56 s on a place with 465k mapped instances).
+- The plugin retries after a refused connect, rescans the port window for the
+  same project from the second retry, tries the remembered port first, and gives
+  a slow daemon 30 s to answer the Hello.
+- A late close or message from an older socket no longer clears the live
+  connection.
+- Long sessions kept their resume buffer: heartbeat pongs are no longer
+  recorded as replayable changes.
+- A disconnect during the bootstrap walk no longer sends a stale snapshot into
+  the next session.
+- The picker sees the whole port window while connected.
+- The plugin stays idle in Play and Run test DataModels.
+- The pairing token is saved under the daemon that issued it.
+- Other attached Studios hear about a change made in one of them.
+- The daemon drops sockets that do not say hello within 5 s, evicts a plugin
+  that stops reading, listens without a fixed 400 ms wait, and no longer lets a
+  second editor extension disconnect the first.
 
 ## [0.6.1] — Fixes for a first sync into a fresh place
 

@@ -251,6 +251,7 @@ type self = {
 	-- cached one; the Widget tears the connection down. Optional: absent in
 	-- minimal/test wirings, where the loud log line is the only signal.
 	onProjectRootMismatch: ((expected: string, got: string) -> ())?,
+	onDaemonOutdated: ((note: string) -> ())?,
 	onProjectRootAccepted: ((root: string) -> ())?,
 	-- Fired with `ProjectOpened.daemon_id` — the daemon's stable per-project
 	-- identifier. The Widget keys this project's stored auth token on it, so a
@@ -321,6 +322,7 @@ function Applier.new(log: Log): Applier
 		onBootstrapSnapshot = nil :: BootstrapSnapshotHook?,
 		projectRoot = nil :: string?,
 		onProjectRootMismatch = nil :: ((expected: string, got: string) -> ())?,
+		onDaemonOutdated = nil :: ((note: string) -> ())?,
 		onProjectRootAccepted = nil :: ((root: string) -> ())?,
 		onDaemonId = nil :: ((daemonId: string) -> ())?,
 		pendingEditProbe = nil :: ((path: string) -> (string?, string?))?,
@@ -347,6 +349,10 @@ function Applier.setProjectRootMismatchHook(
 	hook: ((expected: string, got: string) -> ())?
 )
 	self.onProjectRootMismatch = hook
+end
+
+function Applier.setDaemonOutdatedHook(self: Applier, hook: ((note: string) -> ())?)
+	self.onDaemonOutdated = hook
 end
 
 function Applier.setProjectRootAcceptedHook(self: Applier, hook: ((root: string) -> ())?)
@@ -729,7 +735,7 @@ end
 -- `MIN_COMPATIBLE_PLUGIN_VERSION` so the three components (daemon /
 -- plugin / extension) refuse to silently misinterpret each other's
 -- frames after a breaking change.
-local MIN_COMPATIBLE_DAEMON_VERSION = "0.3.0"
+local MIN_COMPATIBLE_DAEMON_VERSION = "0.7.0"
 
 -- Cheap semver compare. Roblox Luau has no semver crate; we only need
 -- the strict precedence on `major.minor.patch` numerics. Pre-release
@@ -759,34 +765,27 @@ local function semverLess(a: string, b: string): boolean
 	return av.patch < bv.patch
 end
 
+function Applier.updateNote(daemonVersion: string?, minPluginVersion: string?, pluginVersion: string): string?
+	if daemonVersion == nil or parseSemver(daemonVersion) == nil or semverLess(daemonVersion, MIN_COMPATIBLE_DAEMON_VERSION) then
+		return `Needs Yeet {MIN_COMPATIBLE_DAEMON_VERSION}: update the Yeet extension or Fluw`
+	end
+	if minPluginVersion ~= nil and semverLess(pluginVersion, minPluginVersion) then
+		return `Needs Yeet {minPluginVersion}: update this plugin`
+	end
+	return nil
+end
+
 local function applyProjectOpened(self: Applier, msg: any)
-	-- Daemon advertises its own CARGO_PKG_VERSION in ProjectOpened. If
-	-- the daemon is older than what the plugin's wire schema needs, log
-	-- a loud warning so the user knows to update — better than silently
-	-- mis-handling unknown frames later in the session. We do NOT force
-	-- a disconnect here (would need a connection callback the Applier
-	-- doesn't own); the daemon will reject the next breaking-changed
-	-- frame and the user reaches the same end-state with a clear log.
-	local daemonVersion = msg.daemon_version
-	if typeof(daemonVersion) ~= "string" or daemonVersion == "" then
-		self.log(
-			`!! daemon did not advertise daemon_version (likely older than `
-				.. MIN_COMPATIBLE_DAEMON_VERSION
-				.. `). Update the daemon before relying on this connection.`
-		)
-	else
-		-- Echo the version (with the build stamp suffix) every connect so
-		-- the user can prove which binary is talking. Without this the
-		-- daemon failure modes look identical to "extension still spawning
-		-- the old bundled binary" — exactly the bug the rename test hit.
-		self.log(`daemon version: {daemonVersion}`)
-		if semverLess(daemonVersion, MIN_COMPATIBLE_DAEMON_VERSION) then
-			self.log(
-				`!! daemon version {daemonVersion} is older than required `
-					.. MIN_COMPATIBLE_DAEMON_VERSION
-					.. `. Update the daemon — frames may misalign and writes can be lost.`
-			)
+	local daemonVersion = if typeof(msg.daemon_version) == "string" and msg.daemon_version ~= "" then msg.daemon_version else nil
+	self.log(`daemon version: {daemonVersion or "unknown"}`)
+	local outdated = Applier.updateNote(daemonVersion, nil, MIN_COMPATIBLE_DAEMON_VERSION)
+	if outdated ~= nil then
+		self.log(`!! {outdated}. Nothing was changed.`)
+		local hook = self.onDaemonOutdated
+		if hook ~= nil then
+			hook(outdated)
 		end
+		return
 	end
 	-- REGRESSION(M26): guard against a daemon serving a DIFFERENT project than
 	-- the one this plugin first bootstrapped against (daemon restarted pointed

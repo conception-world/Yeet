@@ -46,7 +46,7 @@ local function newApplier()
 	end
 end
 
-local opened = { type = "project_opened", daemon_version = "0.6.2", project = { name = "P", tree = {} }, initial_files = {} }
+local opened = { type = "project_opened", daemon_version = "0.7.0", project = { name = "P", tree = {} }, initial_files = {} }
 
 local failures = 0
 local function check(name: string, ok: boolean)

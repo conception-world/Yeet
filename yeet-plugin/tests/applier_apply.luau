@@ -94,7 +94,7 @@ local function newApplier()
 	return applier, acks, naks, diverged
 end
 
-local opened = { type = "project_opened", daemon_version = "0.6.2", project = { name = "P", tree = {} }, initial_files = {} }
+local opened = { type = "project_opened", daemon_version = "0.7.0", project = { name = "P", tree = {} }, initial_files = {} }
 
 local failures = 0
 local function check(name: string, ok: boolean)
@@ -189,7 +189,7 @@ do
 		table.insert(accepted, root)
 	end)
 	applier:setExpectedProjectRoot("D:\\Games\\Alpha")
-	applier:dispatch({ type = "project_opened", daemon_version = "0.6.2", project_root = "d:/games/alpha/", project = { name = "P", tree = {} }, initial_files = {} })
+	applier:dispatch({ type = "project_opened", daemon_version = "0.7.0", project_root = "d:/games/alpha/", project = { name = "P", tree = {} }, initial_files = {} })
 	check("same project root in another spelling is accepted", mismatches == 0 and accepted[1] == "d:/games/alpha/")
 	applier:dispatch({ type = "file_created", path = "src/Ok.luau", kind = "module_script", content = "o", sha256 = "sha:o" })
 
@@ -205,7 +205,7 @@ do
 		otherBootstrapped = false
 	end)
 	other:setExpectedProjectRoot("D:/Games/Alpha")
-	other:dispatch({ type = "project_opened", daemon_version = "0.6.2", project_root = "D:/Games/Beta", project = { name = "P", tree = {} }, initial_files = {} })
+	other:dispatch({ type = "project_opened", daemon_version = "0.7.0", project_root = "D:/Games/Beta", project = { name = "P", tree = {} }, initial_files = {} })
 	other:dispatch({ type = "file_created", path = "src/X.luau", kind = "module_script", content = "x", sha256 = "sha:x" })
 	check("a different project root is refused before any change", otherMismatch == 1 and otherBootstrapped == false)
 
@@ -215,7 +215,7 @@ do
 		freshMismatch += 1
 	end)
 	fresh:setExpectedProjectRoot(nil)
-	fresh:dispatch({ type = "project_opened", daemon_version = "0.6.2", project_root = "D:/Games/Beta", project = { name = "P", tree = {} }, initial_files = {} })
+	fresh:dispatch({ type = "project_opened", daemon_version = "0.7.0", project_root = "D:/Games/Beta", project = { name = "P", tree = {} }, initial_files = {} })
 	check("no bound root accepts the first project", freshMismatch == 0)
 end
 

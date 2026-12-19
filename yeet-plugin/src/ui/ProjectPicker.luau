@@ -36,12 +36,14 @@ export type DaemonEntry = {
 	projectRoot: string,
 	port: number,
 	daemonVersion: string,
+	minPluginVersion: string?,
 	pluginConnected: boolean,
 	url: string,
 }
 
 export type Props = {
 	entries: { DaemonEntry },
+	updateNote: ((entry: DaemonEntry) -> string?)?,
 	selectedDaemonId: string?,
 	scanning: boolean,
 	-- True while a connection is live. The picker locks down rather than
@@ -84,6 +86,7 @@ local function Row(props: {
 	entry: DaemonEntry,
 	selected: boolean,
 	enabled: boolean,
+	note: string?,
 	onClick: () -> (),
 	layoutOrder: number,
 })
@@ -99,6 +102,13 @@ local function Row(props: {
 			Padding = UDim.new(0, theme.spacing.tight),
 		}),
 	}
+	if props.note ~= nil then
+		badges.update = Roact.createElement(Badge, {
+			text = "update",
+			color = theme.colors.accentWarning,
+			layoutOrder = 0,
+		})
+	end
 	if entry.pluginConnected then
 		badges.inUse = Roact.createElement(Badge, {
 			text = "in use",
@@ -175,7 +185,7 @@ local function Row(props: {
 			root = Roact.createElement("TextLabel", {
 				Size = UDim2.new(1, 0, 0, 13),
 				BackgroundTransparency = 1,
-				Text = entry.projectRoot,
+				Text = props.note or entry.projectRoot,
 				TextColor3 = theme.colors.textMuted,
 				Font = theme.typography.caption.font,
 				TextSize = theme.typography.caption.size,
@@ -306,10 +316,12 @@ local function ProjectPicker(props: Props)
 
 	for _, entry in entries do
 		order += 1
+		local note = if props.updateNote ~= nil then props.updateNote(entry) else nil
 		rows["d" .. entry.daemonId] = Roact.createElement(Row, {
 			entry = entry,
 			selected = props.selectedDaemonId == entry.daemonId,
-			enabled = enabled,
+			enabled = enabled and note == nil,
+			note = note,
 			onClick = function()
 				props.onSelect(entry.daemonId)
 			end,

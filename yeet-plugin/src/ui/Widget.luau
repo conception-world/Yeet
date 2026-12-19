@@ -161,6 +161,7 @@ type ApplierHandle = {
     hook: ((expected: string, got: string) -> ())?
   ) -> (),
   setProjectRootAcceptedHook: (self: ApplierHandle, hook: ((root: string) -> ())?) -> (),
+  setDaemonOutdatedHook: (self: ApplierHandle, hook: ((note: string) -> ())?) -> (),
   setExpectedProjectRoot: (self: ApplierHandle, root: string?) -> (),
   setPendingEditProbe: (
     self: ApplierHandle,
@@ -189,6 +190,7 @@ type DaemonEntry = {
   projectRoot: string,
   port: number,
   daemonVersion: string,
+  minPluginVersion: string?,
   pluginConnected: boolean,
   url: string,
 }
@@ -238,7 +240,7 @@ type ViewProps = {
 -- MIN_COMPATIBLE_PLUGIN_VERSION) and shown in the dock title, so the two must
 -- never drift — a plugin that advertises one version and displays another makes
 -- "which build am I running?" unanswerable from a bug report.
-local PLUGIN_VERSION = "0.6.2"
+local PLUGIN_VERSION = "0.7.0"
 
 -- First port a daemon tries, and so the fallback when nothing has been picked.
 -- Not a promise of where any given daemon is: with one daemon per project they
@@ -567,6 +569,9 @@ local function WidgetView(props: ViewProps)
       -- in the order the user works.
       picker = Roact.createElement(ProjectPicker, {
         entries = props.daemons,
+        updateNote = function(entry: DaemonEntry): string?
+          return Applier.updateNote(entry.daemonVersion, entry.minPluginVersion, PLUGIN_VERSION)
+        end,
         selectedDaemonId = props.selectedDaemonId,
         scanning = props.scanning,
         connected = props.connected,
@@ -1651,6 +1656,11 @@ function Widget._onConnectPressed(self: Widget)
       self.activeDaemonId = daemonId
     end
     confirmDaemon(daemonId)
+  end)
+  applier:setDaemonOutdatedHook(function(_note: string)
+    task.defer(function()
+      self:_teardownConnection()
+    end)
   end)
   applier:setProjectRootMismatchHook(function(_expected: string, got: string)
     self:_appendLog(`!! disconnected: the daemon serves a different project than this place ({got})`)

@@ -235,7 +235,7 @@ async fn connect_as_with_session(
     let (mut ws, _resp) = connect_async(request).await.context("ws connect")?;
     let hello = json!({
         "type": "hello",
-        "version": "0.3.0",
+        "version": "0.7.0",
         "role": role,
         "studio_snapshot": [],
         "session_id": session_id,

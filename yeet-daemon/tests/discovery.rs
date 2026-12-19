@@ -79,6 +79,11 @@ async fn discovery_probe_returns_daemon_identity() -> Result<()> {
         str_field(&info, "daemon_version").is_some(),
         "the picker greys out daemons too old for this plugin"
     );
+    assert_eq!(
+        str_field(&info, "min_plugin_version"),
+        Some("0.7.0"),
+        "the picker greys out daemons that need a newer plugin"
+    );
     assert!(
         info.get("port").and_then(Value::as_u64).is_some_and(|p| p > 0),
         "port should be the real bound port"
@@ -121,7 +126,7 @@ async fn discovery_probe_never_leaks_secrets() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn discovery_answers_even_a_client_too_old_to_connect() -> Result<()> {
     let daemon = spawn_test_daemon(&[("src/A.luau", "v1")])?;
-    // Below MIN_COMPATIBLE_PLUGIN_VERSION (0.2.0) — a real session with this
+    // Below MIN_COMPATIBLE_PLUGIN_VERSION (0.7.0) — a real session with this
     // version is rejected outright.
     let info = probe_with_version(&daemon, "0.1.0").await?;
     assert_eq!(
@@ -198,7 +203,7 @@ async fn probing_does_not_disturb_a_connected_plugin_session() -> Result<()> {
         .send(Message::Text(
             json!({
                 "type": "hello",
-                "version": "0.5.0",
+                "version": "0.7.0",
                 "role": "plugin",
                 "studio_snapshot": [],
                 "auth_token": daemon.auth_token(),

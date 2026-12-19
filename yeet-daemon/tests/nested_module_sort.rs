@@ -57,7 +57,7 @@ async fn bulk_preview_emits_init_files_before_siblings() -> Result<()> {
         let (mut ws, _resp) = connect_async(request).await.context("ws connect")?;
         let hello = json!({
             "type": "hello",
-            "version": "0.3.0",
+            "version": "0.7.0",
             "role": "plugin",
             "studio_snapshot": [],
             "request_bootstrap_preview": true,
@@ -147,7 +147,7 @@ async fn bulk_preview_keeps_alphabetical_order_for_flat_tree() -> Result<()> {
         let (mut ws, _resp) = connect_async(request).await.context("ws connect")?;
         let hello = json!({
             "type": "hello",
-            "version": "0.3.0",
+            "version": "0.7.0",
             "role": "plugin",
             "studio_snapshot": [],
             "request_bootstrap_preview": true,
@@ -202,7 +202,7 @@ async fn connect_with_bootstrap_preview(daemon: &common::TestDaemon) -> Result<c
     let (mut ws, _resp) = connect_async(request).await.context("ws connect")?;
     let hello = json!({
         "type": "hello",
-        "version": "0.3.0",
+        "version": "0.7.0",
         "role": "plugin",
         "studio_snapshot": [],
         "request_bootstrap_preview": true,

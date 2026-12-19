@@ -278,6 +278,21 @@ do
 	check("a daemon rename removes the folder it emptied", old ~= nil and old.Parent == nil and root:FindFirstChild("New") ~= nil)
 end
 
+do
+	check("a current daemon needs no update", Applier.updateNote("0.7.0", "0.7.0", "0.7.0") == nil)
+	check("an old daemon asks for a newer extension", (Applier.updateNote("0.6.2", nil, "0.7.0") or ""):find("update the Yeet extension", 1, true) ~= nil)
+	check("a daemon with no version asks for an update", Applier.updateNote(nil, nil, "0.7.0") ~= nil)
+	check("a daemon that needs a newer plugin says so", (Applier.updateNote("0.8.0", "0.8.0", "0.7.0") or ""):find("update this plugin", 1, true) ~= nil)
+
+	local applier = Applier.new(function() end)
+	local told: string? = nil
+	applier:setDaemonOutdatedHook(function(note: string)
+		told = note
+	end)
+	applier:dispatch({ type = "project_opened", daemon_version = "0.6.2", project_root = "D:/Games/Old", project = { name = "P", tree = {} }, initial_files = {} })
+	check("an old daemon is refused before anything syncs", told ~= nil and applier.projectRoot == nil and not applier.bootstrapped)
+end
+
 if failures > 0 then
 	error(`{failures} check(s) failed`)
 end

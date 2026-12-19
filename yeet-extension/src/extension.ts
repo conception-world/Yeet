@@ -25,7 +25,7 @@ const SHUTDOWN_GRACE_MS = 2000;
 // warning naming both versions; sync continues to operate (semver
 // minor compat usually holds), but the user knows what to fix when
 // behavior gets weird.
-const EXPECTED_DAEMON_VERSION = "0.6.2";
+const EXPECTED_DAEMON_VERSION = "0.7.0";
 // How long to wait for the daemon's `yeet-port:` line before giving up and
 // assuming it landed on the window's base port. The daemon prints it the
 // instant it binds, so reaching this timeout means something is wrong (the
@@ -584,9 +584,8 @@ async function startDaemonInner(): Promise<void> {
 			);
 			void vscode.window.showWarningMessage(
 				`Yeet daemon version mismatch: extension v${EXPECTED_DAEMON_VERSION}, daemon v${actual}. `
-					+ `Sync may misbehave on protocol-level changes. `
-					+ `Rebuild the daemon (cargo build --release) or clear `
-					+ `the yeet.daemonPath setting to use the bundled binary.`,
+					+ `Update the Yeet extension, or clear the yeet.daemonPath `
+					+ `setting to use the daemon bundled with it.`,
 			);
 		} else {
 			output?.appendLine(`[yeet] daemon version ${actual} matches extension`);

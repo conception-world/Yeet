@@ -1,96 +1,58 @@
-# Publishing to VS Code Marketplace — checklist
+# Releasing Yeet
 
-Before running `vsce publish`, walk through this list. Skipping any
-step here either breaks the publish (`vsce publish` errors out) or
-ships an extension with broken links visible in the Marketplace
-listing.
+The daemon, the Studio plugin and the extension share one version and ship
+from the same commit. A plugin and a daemon from different commits can lose
+edits, so never publish one part alone.
 
-## 1. Replace the placeholder publisher name
+## 1. Bump the version
 
-Open `package.json`. Today the `publisher` field reads:
+Change it in every place, then run the tests:
 
-```json
-"publisher": "yeet-dev-TODO-replace-before-publish",
-```
+- `yeet-daemon/Cargo.toml` (and `cargo update -p yeet-daemon` for the lock file)
+- `yeet-extension/package.json`, `package-lock.json` and `EXPECTED_DAEMON_VERSION`
+  in `yeet-extension/src/extension.ts`
+- `PLUGIN_VERSION` in `yeet-plugin/src/ui/Widget.luau` and `src/net/Discovery.luau`,
+  the banner in `yeet-plugin/src/init.server.luau`, and `yeet-plugin/wally.toml`
 
-Replace with the **exact** publisher slug you registered at
-https://marketplace.visualstudio.com/manage/publishers. If you
-haven't registered yet, do that first — it's free and takes a
-couple of minutes via Microsoft account.
+If the wire protocol changed in a way an older part can't handle, also raise
+`MIN_COMPATIBLE_PLUGIN_VERSION` (daemon `main.rs`) and
+`MIN_COMPATIBLE_DAEMON_VERSION` (plugin `sync/Applier.luau`) together.
 
-```json
-"publisher": "your-actual-publisher-slug",
-```
+Tests: `cargo test --workspace -- --test-threads=1` in `yeet-daemon`,
+`lune run tests/<file>.luau` for each file in `yeet-plugin/tests`, and
+`npm run typecheck` in `yeet-extension`.
 
-If you `vsce publish` with the placeholder string, it fails with
-"publisher not found" — no extension goes live, but the error
-log clearly points at this field.
+## 2. Write the changelog
 
-## 2. Update repository / bugs / homepage URLs
+Add a `## [X.Y.Z]` section at the top of the root `CHANGELOG.md`. The release
+workflow uses that section as the release notes and ships the file inside the
+extension.
 
-The `package.json` `repository`, `bugs`, and `homepage` fields all
-point at `https://github.com/yeet-dev/yeet`. If your real public
-repo lives elsewhere (different org, different name), update all
-three. The Marketplace listing renders these as live links in the
-sidebar; broken links erode user trust on day one.
+## 3. Tag
 
-```json
-"repository": { "type": "git", "url": "https://github.com/<org>/<repo>.git" },
-"bugs": { "url": "https://github.com/<org>/<repo>/issues" },
-"homepage": "https://github.com/<org>/<repo>#readme",
-```
+Merge into `main`, then push a `vX.Y.Z` tag. `.github/workflows/release.yml`
+checks that the tag matches every version, builds the daemon, packages the
+extension with the daemon inside, builds `Yeet.rbxm` with Rojo, and creates the
+GitHub release with `yeet-daemon-windows-x64.exe`, `yeet-X.Y.Z.vsix` and
+`Yeet.rbxm`.
 
-The README also references `https://github.com/yeet-dev/yeet/releases`
-in the "Daemon binary" section — `grep -rn "yeet-dev/yeet"` to find
-every site and update consistently.
+## 4. Publish the extension
 
-## 3. Verify `bin/win-x64/yeet-daemon.exe` is present and current
-
-The bundled daemon is what makes a fresh-install experience zero-
-setup on Windows. From the repo root:
+Download the `.vsix` from the release, then:
 
 ```
-cd yeet-daemon
-cargo build --release
-cp target/release/yeet-daemon.exe ../yeet-extension/bin/win-x64/
+npx @vscode/vsce publish --packagePath yeet-X.Y.Z.vsix
+npx ovsx publish yeet-X.Y.Z.vsix -p <Open VSX token>
 ```
 
-Without this binary, every Windows user who installs from the
-Marketplace sees a "no daemon binary available" error on first
-start. Confirm `bin/win-x64/yeet-daemon.exe` exists and that its
-timestamp matches your last `cargo build --release`.
+`vsce` asks for a Marketplace token for the `conceptionworld` publisher.
 
-## 4. Code-signing (optional but strongly recommended)
+## 5. Publish the plugin
 
-The Windows binary is **not** code-signed. SmartScreen will warn
-"Windows protected your PC" on first launch, scaring corporate
-users into clicking "Don't run". Long-term fix: sign with an
-Authenticode certificate (~$300/year via DigiCert / Sectigo).
+Insert `Yeet.rbxm` from the release into a place in Studio, right-click the plugin script and
+use **Publish as Plugin**, choosing the existing Yeet asset to overwrite it.
 
-Short-term workaround is documented in README.md (Requirements →
-Windows: SmartScreen warning), but losing 10-30% of installs to
-SmartScreen anxiety is a real cost on a polished public extension.
+## 6. Update Fluw
 
-## 5. Smoke-publish via `--dry-run`
-
-Run `vsce publish --dry-run` (or `vsce package` and inspect the
-.vsix manually) before the real publish. The dry-run validates:
-
-- publisher exists and matches the slug
-- repository URLs are reachable
-- the bundled .vsix size is reasonable
-- no required field is missing
-
-If the dry-run passes cleanly, `vsce publish` (without `--dry-run`)
-ships the extension live.
-
-## 6. Tag the release in git
-
-```
-git tag v0.3.0
-git push origin v0.3.0
-```
-
-Helps users on the CHANGELOG follow exact commits, and lets the
-GitHub Releases page hold the macOS / Linux pre-built binaries
-for users who can't use the bundled win-x64 one.
+Fluw bundles the daemon. Set `VERSION` in `src-tauri/src/yeet/daemon.rs` to the
+new version and the Yeet tag in `.github/workflows/release.yml`.

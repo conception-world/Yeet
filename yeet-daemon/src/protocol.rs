@@ -670,6 +670,7 @@ pub enum ServerMsg {
         /// dialed, but makes the frame self-describing in logs.
         port: u16,
         daemon_version: String,
+        min_plugin_version: String,
         /// True when a plugin already holds a live session with this daemon.
         /// The picker renders it as "in use" so the user does not take a
         /// connection away from another open place by accident.
@@ -843,6 +844,7 @@ pub enum SyncErrorKind {
     /// create_dir_all, atomic_write, etc.) fails inside a Studio→IDE
     /// sync path.
     HandlerFailed,
+    IncompatibleVersion,
 }
 
 /// Summary of one completed syncback. Returned inside `SyncbackComplete` so

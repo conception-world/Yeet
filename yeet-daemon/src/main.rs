@@ -148,21 +148,10 @@ const MAX_APPLY_ATTEMPTS: u32 = 3;
 /// Minimum plugin/extension `Hello { version }` value the daemon will accept.
 /// Compared via `semver::Version`, NOT lexicographically.
 ///
-/// Set to `"0.2.0"` deliberately: that version is the latest one
-/// actively in the wild (Studio plugin layout cache often holds it
-/// across Studio relaunches even after the new .rbxm is dropped into
-/// the Plugins folder). Rejecting it would force users to manually
-/// flush the Studio plugin cache to upgrade — which they shouldn't
-/// have to do for what's a backwards-compatible wire change.
-///
-/// The daemon is robust to old plugins missing newer fields
-/// (`auth_token`, etc.) because every new field is `#[serde(default)]`
-/// or `Option<T>`. The auth gate (`authenticate_or_pair`) is
-/// best-effort and never bails, so a v0.2.0 plugin that doesn't know
-/// about `auth_token` is treated as "no token offered" and proceeds.
-/// Bump this floor only when a future protocol change actually
-/// breaks old plugins in a way the daemon can't handle.
-const MIN_COMPATIBLE_PLUGIN_VERSION: &str = "0.2.0";
+/// Raised to 0.7.0: a 0.6.x plugin lacks the synced-sha guard, and with this
+/// daemon it can lose an `init` script's disk version on a folder rename.
+/// A rejected plugin gets a `SyncError { kind: IncompatibleVersion }` first.
+const MIN_COMPATIBLE_PLUGIN_VERSION: &str = "0.7.0";
 /// Hard cap on the size of a single `content` payload the daemon will accept
 /// from a client, in bytes. 10 MiB is well above any realistic script (the
 /// largest script in Roblox core is under 300 KB) and well below what would
@@ -5204,6 +5193,7 @@ async fn handle_connection(
                 project_root,
                 port: local_port,
                 daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+                min_plugin_version: MIN_COMPATIBLE_PLUGIN_VERSION.to_owned(),
                 plugin_connected: plugin_presence.load(std::sync::atomic::Ordering::Acquire),
             },
         )
@@ -5251,6 +5241,15 @@ async fn handle_connection(
             min_required = MIN_COMPATIBLE_PLUGIN_VERSION,
             "rejecting handshake: client version below minimum"
         );
+        let _ = write_frame(
+            &mut writer,
+            &ServerMsg::SyncError {
+                kind: SyncErrorKind::IncompatibleVersion,
+                path: String::new(),
+                reason: format!("This project runs Yeet {}. Update the Yeet plugin to {MIN_COMPATIBLE_PLUGIN_VERSION} or newer", env!("CARGO_PKG_VERSION")),
+            },
+        )
+        .await;
         bail!(
             "incompatible client version {} (daemon requires >= {})",
             version,

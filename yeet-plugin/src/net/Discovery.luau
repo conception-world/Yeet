@@ -48,6 +48,7 @@ export type DaemonEntry = {
 	projectRoot: string,
 	port: number,
 	daemonVersion: string,
+	minPluginVersion: string?,
 	-- True when another Studio place already holds a session with this daemon.
 	-- The picker surfaces it so the user does not take a connection away from
 	-- a place they have open elsewhere.
@@ -84,7 +85,7 @@ local Discovery = {}
 -- because this module sits below the UI layer and must not depend upward on
 -- it; the value only labels the handshake, since discovery is answered before
 -- the daemon's version gate.
-local PLUGIN_VERSION = "0.6.2"
+local PLUGIN_VERSION = "0.7.0"
 
 -- Keep in lockstep with PORT_WINDOW_BASE / PORT_WINDOW_SIZE in
 -- yeet-daemon/src/main.rs. A daemon outside this window is unreachable by the
@@ -165,6 +166,7 @@ local function parseEntry(payload: Payload, port: number): DaemonEntry?
 		daemonVersion = if typeof(payload.daemon_version) == "string"
 			then payload.daemon_version
 			else "?",
+		minPluginVersion = if typeof(payload.min_plugin_version) == "string" then payload.min_plugin_version else nil,
 		pluginConnected = payload.plugin_connected == true,
 		url = string.format("ws://127.0.0.1:%d", resolvedPort),
 	}

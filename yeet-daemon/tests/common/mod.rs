@@ -251,10 +251,10 @@ pub async fn connect_as(daemon: &TestDaemon, role: &str) -> Result<Ws> {
     let (mut ws, _resp) = connect_async(request).await.context("ws connect")?;
     let hello = serde_json::json!({
         "type": "hello",
-        // Bumped to 0.3.0 in lockstep with MIN_COMPATIBLE_PLUGIN_VERSION
+        // Bumped to 0.7.0 in lockstep with MIN_COMPATIBLE_PLUGIN_VERSION
         // — the tests must mirror what real plugins/extensions send so
         // the handshake succeeds.
-        "version": "0.3.0",
+        "version": "0.7.0",
         "role": role,
         "studio_snapshot": [],
         // Auth token read straight from the daemon's
